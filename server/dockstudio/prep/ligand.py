@@ -6,13 +6,18 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
-from meeko import MoleculePreparation, PDBQTWriterLegacy
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
 from ..logging import get_logger
 from ..models import LigandIdentity, LigandQCProfile, PreparationError, PreparedLigand
 from .identity import check_ligand_against_cocrystal, check_ligand_identity
+from .macrocycle import (
+    DEFAULT_MACROCYCLE_MODE,
+    normalize_macrocycle_mode,
+    pdbqt_glue_atom_types,
+    write_pdbqt_for_mode,
+)
 from .tcm import (
     desalt_and_filter,
     generate_conformers_and_min_energy,
@@ -83,17 +88,26 @@ def _prepare_core_mol(
     return standardized
 
 
-def _mol_to_pdbqt(mol: Chem.Mol, name: str) -> str:
-    """Prepares and writes ligand PDBQT using Meeko."""
-    try:
-        setups = MoleculePreparation().prepare(mol)
-    except Exception as exc:
-        raise PreparationError(f"meeko failed to prepare ligand: {exc}") from exc
-    if not setups:
-        raise PreparationError("meeko produced no molecule setup for ligand")
-    pdbqt, ok, err = PDBQTWriterLegacy.write_string(setups[0])
-    if not ok or not pdbqt:
-        raise PreparationError(f"meeko PDBQT writing failed: {err}")
+def _mol_to_pdbqt(mol: Chem.Mol, name: str, macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE) -> str:
+    """Prepares and writes ligand PDBQT using Meeko under ``macrocycle_mode``.
+
+    ``rigid`` closes macrocycle rings (``rigid_macrocycles=True``) so the PDBQT
+    carries no ``G0``/``CG0`` pseudo atom and Uni-Dock/GNINA/PoseBusters can read
+    it.  ``flexible``/``auto-split`` keep Meeko's historical ring-opening
+    behaviour; the pseudo atom is logged because it is the reason only Vina can
+    dock such a ligand (P0b-6).
+    """
+    mode = normalize_macrocycle_mode(macrocycle_mode)
+    pdbqt = write_pdbqt_for_mode(mol, mode, name)
+    glue = pdbqt_glue_atom_types(pdbqt)
+    if glue:
+        log.info(
+            "ligand %s prepared with macrocycle-mode=%s: opened ring pseudo atom(s) %s; "
+            "only Vina can dock this PDBQT (GNINA/PoseBusters cannot parse it)",
+            name,
+            mode,
+            "/".join(glue),
+        )
     return pdbqt
 
 
@@ -139,11 +153,12 @@ def _write_ligand(
     parent_id: str | None = None,
     ligand_id: str | None = None,
     identity: LigandIdentity | None = None,
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
 ) -> PreparedLigand:
     lid = ligand_id or uuid.uuid4().hex[:8]
     lig_dir = out_dir / lid
     lig_dir.mkdir(parents=True, exist_ok=True)
-    pdbqt = _mol_to_pdbqt(mol, name or lid)
+    pdbqt = _mol_to_pdbqt(mol, name or lid, macrocycle_mode=macrocycle_mode)
     pdbqt_path = lig_dir / "ligand.pdbqt"
     pdbqt_path.write_text(pdbqt, encoding="utf-8")
     mol_no_h = Chem.RemoveHs(mol)
@@ -173,6 +188,7 @@ def prepare_ligand_from_smiles(
     max_heavy: int = 120,
     cocrystal_sdf: Path | None = None,
     cocrystal_smiles: str | None = None,
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
 ) -> PreparedLigand:
     """Build a ligand PDBQT from a SMILES string with intelligent desalting,
     elemental/size filtering, MMFF94s conformer ensemble energy baseline,
@@ -183,6 +199,11 @@ def prepare_ligand_from_smiles(
     verdict is returned on ``PreparedLigand.identity``.  Preparation is the only
     moment the comparison is meaningful: a SMILES without ``@``/``@@`` does not
     name a stereoisomer until conformer generation picks one.
+
+    ``macrocycle_mode`` selects the Meeko macrocycle treatment (P0b-6):
+    ``rigid`` closes the ring (``rigid_macrocycles=True``) so the PDBQT carries
+    no ``G0``/``CG0`` pseudo atom, while the default ``flexible`` keeps the
+    historical ring-opened preparation (only Vina can dock it).
     """
     smiles = (smiles or "").strip()
     if not smiles:
@@ -225,6 +246,7 @@ def prepare_ligand_from_smiles(
         parent_id=parent_id,
         ligand_id=ligand_id,
         identity=identity,
+        macrocycle_mode=macrocycle_mode,
     )
 
 
@@ -236,11 +258,15 @@ def prepare_ligand_from_file(
     ligand_id: str | None = None,
     min_heavy: int = 3,
     max_heavy: int = 120,
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
 ) -> PreparedLigand:
     """Build a ligand PDBQT from an .sdf/.mol/.mol2 file.
 
     Parsing goes through in-memory mol blocks so unicode/non-ASCII paths work
-    (RDKit's file-based suppliers fail on such paths on Windows)."""
+    (RDKit's file-based suppliers fail on such paths on Windows).
+
+    ``macrocycle_mode`` has the same meaning as in
+    :func:`prepare_ligand_from_smiles` (P0b-6)."""
     suffix = path.suffix.lower()
     text = path.read_text(encoding="utf-8", errors="replace")
     mol: Chem.Mol | None = None
@@ -299,4 +325,5 @@ def prepare_ligand_from_file(
         derivative_type=derivative_type,
         parent_id=parent_id,
         ligand_id=ligand_id,
+        macrocycle_mode=macrocycle_mode,
     )

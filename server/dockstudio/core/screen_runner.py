@@ -22,13 +22,13 @@ from __future__ import annotations
 import csv
 import json
 import math
-import os
 import shutil
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,21 @@ from ..models import (
     ScreeningCandidateRow,
     ScreeningConfig,
     ScreeningFunnelReport,
+)
+from ..prep.macrocycle import (
+    TEMPLATE_MAP_ATOM_COUNT,
+    TEMPLATE_MAP_NO_GEOMETRY,
+    TEMPLATE_MAP_NOT_UNIQUE,
+    decide_macrocycle_pose_restore,
+    engine_for_ligand,
+    is_macrocycle,
+    mode_uses_vina_only,
+    normalize_macrocycle_mode,
+    pdbqt_has_glue_atoms,
+    restore_with_template_connectivity,
+    routing_audit_fields,
+    routing_explanation,
+    write_closed_ring_sdf,
 )
 
 log = get_logger("core.screen_runner")
@@ -466,12 +481,19 @@ def pose_coords_are_real(mol: Chem.Mol | None) -> bool:
     really are the ligand atoms.  For a chemically incompatible placeholder pose the
     geometry is anchored by definition, so its strain value is reported but must
     never veto a candidate (it would be a bogus high-strain rejection).
+
+    ``GetBoolProp`` has **no** default-argument overload in RDKit (the two-argument
+    call raises ``ArgumentError``); the previous ``GetBoolProp(key, False)`` inside
+    a bare ``except`` therefore returned ``False`` for *every* molecule, silently
+    disabling the "only real coordinates may veto" guard.  Check ``HasProp`` first.
     """
     if mol is None:
         return False
     try:
-        return bool(mol.GetBoolProp(_REAL_POSE_COORDS_PROP, False))
-    except Exception:
+        if not mol.HasProp(_REAL_POSE_COORDS_PROP):
+            return False
+        return bool(mol.GetBoolProp(_REAL_POSE_COORDS_PROP))
+    except Exception:  # pragma: no cover - defensive
         return False
 
 
@@ -740,6 +762,7 @@ def gnina_cnn_rescore(
     top_pose_file: Path | None,
     box: Box | None,
     run_dir: Path,
+    reference_smiles: str | None = None,
 ) -> tuple[float | None, float | None, str | None]:
     """In-place GNINA CNN rescore of one verified pose; never degrades silently.
 
@@ -760,10 +783,43 @@ def gnina_cnn_rescore(
             None,
             marker(GNINA_RESCORE_UNAVAILABLE, f"{ligand_id} 没有可用的对接构象文件"),
         )
+    # GNINA cannot read Meeko's G0/CG0 pseudo atoms ("Element 'G'").  A caller
+    # normally hands over the closed-ring SDF already; this is the second line of
+    # defence so a raw G0 PDBQT can never reach the parser.  The pose GNINA
+    # returns is only mined for CNN numbers - it is never adopted as the
+    # delivered pose (it re-orders atoms and can drop a ring bond).
+    ligand_for_gnina = top_pose_file
+    try:
+        pose_text = top_pose_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pose_text = ""
+    if pdbqt_has_glue_atoms(pose_text):
+        if not reference_smiles:
+            return (
+                None,
+                None,
+                marker(
+                    GNINA_RESCORE_UNAVAILABLE,
+                    f"{ligand_id} 的姿态含 G0/CG0 伪原子且没有配体模板，无法交给 GNINA",
+                ),
+            )
+        decision = decide_macrocycle_pose_restore(pose_text, reference_smiles, ligand_id)
+        if not decision.measurable or decision.mol is None:
+            return (
+                None,
+                None,
+                marker(
+                    GNINA_RESCORE_UNAVAILABLE,
+                    decision.alert or f"{ligand_id} 的大环姿态无法闭环重建",
+                ),
+            )
+        ligand_for_gnina = write_closed_ring_sdf(
+            decision.mol, Path(run_dir) / f"gnina_ligand_{ligand_id}.sdf"
+        )
     try:
         gnina_res = engine.dock(
             receptor_pdbqt,
-            top_pose_file,
+            ligand_for_gnina,
             box or Box(center=(0, 0, 0), size=(20, 20, 20)),
             DockParams(
                 exhaustiveness=1,
@@ -1010,8 +1066,14 @@ class CheckpointManager:
         lle: float = 0.0,
         run_dir: str = "",
         n_modes: int = 1,
+        extra: dict[str, Any] | None = None,
     ) -> None:
-        """Records a single-pass docking result for single-tier runs."""
+        """Records a single-pass docking result for single-tier runs.
+
+        ``extra`` carries the P0b-6 routing audit fields (``macrocycle_mode`` /
+        ``routed_engine`` / ...) so the checkpoint - not only the log - explains
+        which engine produced each score.
+        """
         row = {
             "ligand_id": ligand_id,
             "affinity": affinity,
@@ -1022,6 +1084,8 @@ class CheckpointManager:
             "n_modes": n_modes,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        if extra:
+            row.update(extra)
         self._write_line(row)
 
     def record_tier1(
@@ -1033,7 +1097,14 @@ class CheckpointManager:
         lle: float,
         run_dir: str,
         n_modes: int = 1,
+        extra: dict[str, Any] | None = None,
     ) -> None:
+        """Records a tier-1 result with the P0b-6 routing audit fields.
+
+        ``extra`` is merged into the row (``macrocycle_mode``, ``routed_engine``,
+        ``is_macrocycle``, ``separate_macrocycle_accounting``) so ``--resume`` and
+        the post-mortem know which engine docked each ligand.
+        """
         row = {
             "tier": 1,
             "ligand_id": ligand_id,
@@ -1045,6 +1116,8 @@ class CheckpointManager:
             "n_modes": n_modes,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        if extra:
+            row.update(extra)
         self._write_line(row)
 
     def record_tier2(
@@ -1056,7 +1129,23 @@ class CheckpointManager:
         is_converged: bool,
         seed_affinities: list[float],
         seed_run_dirs: list[str],
+        strain_energy: float | None = None,
+        affinity_corrected: float | None = None,
+        is_strain_ok: bool | None = None,
+        sile: float | None = None,
+        le: float | None = None,
+        n_heavy: int | None = None,
+        has_unphysical_seed: bool | None = None,
     ) -> None:
+        """Records a tier-2 multi-seed result **with its audit fields** (P0a-3).
+
+        The MKK4 post-mortem could not say *why* the 65 tier-2 glycosides vanished
+        because this record only held ``affinity_mean/std/rmsd/is_converged``: the
+        strain energy, the strain-corrected affinity, the strain verdict and the
+        SILE/LE/heavy-atom count the cut-off used were never persisted.  They are
+        written now (``None`` when not applicable) so the elimination can be
+        reconstructed from the checkpoint alone.
+        """
         row = {
             "tier": 2,
             "ligand_id": ligand_id,
@@ -1066,6 +1155,17 @@ class CheckpointManager:
             "is_converged": is_converged,
             "seed_affinities": seed_affinities,
             "seed_run_dirs": seed_run_dirs,
+            # P0a-3 audit fields: the values the tier-2 QC/cut-off actually used.
+            "strain_energy": strain_energy,
+            "affinity_corrected": affinity_corrected,
+            "is_strain_ok": is_strain_ok,
+            "sile": sile,
+            "le": le,
+            "n_heavy": n_heavy,
+            # True when at least one seed produced a positive affinity: the whole
+            # ligand is a failed dock, and a resume must reach the same verdict
+            # even though the surviving seeds' mean looks physical.
+            "has_unphysical_seed": has_unphysical_seed,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         self._write_line(row)
@@ -1078,6 +1178,76 @@ class CheckpointManager:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         self._write_line(row)
+
+    def record_eliminated(
+        self,
+        ligand_id: str,
+        eliminated_by: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Append a per-ligand elimination record to the ``eliminated.jsonl`` ledger.
+
+        Deliberately a *separate* file from ``checkpoint.jsonl``: the checkpoint
+        is the resume source of truth and ``load_completed`` indexes every line
+        by ``ligand_id``, so an elimination line there would make a rejected
+        molecule look "completed" on resume.  The ledger is audit-only
+        (``eliminated_by`` vocabulary, P0a-3) and never feeds the funnel counts.
+        """
+        row = {
+            "ligand_id": str(ligand_id),
+            "eliminated_by": eliminated_by,
+            "detail": dict(detail or {}),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            ledger = self.path.parent / "eliminated.jsonl"
+            with open(ledger, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def load_eliminated(self) -> dict[str, str]:
+        """Read ``eliminated.jsonl`` as ``ligand_id -> eliminated_by`` (first wins).
+
+        The ledger is append-only across resumes and a ligand may be written more
+        than once (a resumed run re-deciding the same cut-off).  The *first*
+        recorded reason is the one that removed the molecule, so later duplicates
+        are ignored.  Lines that do not parse, lack the two required fields, or
+        carry a reason outside :data:`ELIMINATED_BY_VOCABULARY` are skipped with a
+        warning - an audit file must never break a run or invent a vocabulary.
+
+        Deliberately *not* folded into :meth:`load_completed`: an elimination line
+        in ``by_id`` would make a rejected molecule look "completed" on resume.
+        """
+        ledger = self.path.parent / "eliminated.jsonl"
+        result: dict[str, str] = {}
+        if not ledger.is_file():
+            return result
+        try:
+            lines = ledger.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            log.warning("Could not read %s: %s", ledger, exc)
+            return result
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                log.warning("Skipping corrupt eliminated.jsonl line: %.120s", line)
+                continue
+            if not isinstance(row, dict):
+                log.warning("Skipping non-object eliminated.jsonl line: %.120s", line)
+                continue
+            lig_id = str(row.get("ligand_id", "") or "")
+            reason = str(row.get("eliminated_by", "") or "")
+            if not lig_id or not reason:
+                log.warning("Skipping eliminated.jsonl line without ligand_id/eliminated_by")
+                continue
+            if reason not in ELIMINATED_BY_VOCABULARY:
+                log.warning("Skipping unknown eliminated_by=%r for %s", reason, lig_id)
+                continue
+            result.setdefault(lig_id, reason)
+        return result
 
     def _write_line(self, data: dict[str, Any]) -> None:
         line = json.dumps(data, ensure_ascii=False)
@@ -1216,6 +1386,435 @@ def export_screening_results_csv(candidates: list[ScreeningCandidateRow], csv_pa
     return csv_path
 
 
+#: Sentinel affinity used by the docking engines / runner for "no usable pose"
+#: (see ``_run_tier1_workers``).  Anything at or above this value is a failed dock,
+#: never a score.
+FULL_LIBRARY_AFFINITY_SENTINEL = 900.0
+
+#: Column header of ``full_library_scores.csv`` (P0a-2).  One row per ligand that
+#: entered the docking pool, regardless of how the funnel trimmed it - the
+#: delivered ``screening_results.csv`` only carries the survivors, which for the
+#: MKK4 run was 100 of 6,489 scored molecules.
+FULL_LIBRARY_CSV_COLUMNS: tuple[str, ...] = (
+    "Ligand_ID",
+    "Name",
+    "Derivative_Type",
+    "Parent_ID",
+    # JSON array of *all* parents (P0b-7): one aglycone can be hydrolysed from
+    # several glycosides, and a single Parent_ID column silently drops the rest.
+    "Parent_IDs",
+    "Tier1_Affinity",
+    "Tier2_Affinity_Mean",
+    "Tier2_Affinity_Std",
+    "Tier2_RMSD_Seed",
+    "Tier2_Converged",
+    "Reached_Tier3",
+    "Status",
+)
+
+#: ``Status`` vocabulary of ``full_library_scores.csv``.
+#:
+#: ``dock_failed`` absorbs every molecule without a *physically usable* score:
+#: the 900 sentinel / missing pose (engine failure) **and** a positive binding
+#: free energy.  The plan's contract (§三 / §4.3 ②) is explicit that a positive
+#: affinity is a failed dock - it used to be exported as ``unphysical_positive``,
+#: which kept a +349.6 kcal/mol "hit" visible as a scored molecule.
+STATUS_DOCK_FAILED = "dock_failed"
+STATUS_TIER1_ONLY = "tier1_only"
+STATUS_TIER2 = "tier2"
+STATUS_TIER3 = "tier3"
+
+#: Highest affinity (kcal/mol) that can still be a real binding score.  Vina-style
+#: scoring is negative for a favourable pose; ``0 < dG < 900`` is numerically
+#: finite but physically meaningless, so it must never rank or converge.
+FULL_LIBRARY_AFFINITY_MAX = 0.0
+
+
+def _tier1_affinity_is_valid(affinity: float | None) -> bool:
+    """A tier-1 affinity is a *recorded* score only below the 900 sentinel."""
+    return affinity is not None and affinity < FULL_LIBRARY_AFFINITY_SENTINEL
+
+
+def _affinity_is_physical(affinity: float | None) -> bool:
+    """Is this a usable binding score (``dG <= 0`` and below the sentinel)?
+
+    Positive affinities are excluded here rather than only in the CSV: they must
+    not enter SILE ranking, multi-seed convergence, the strain-corrected mean or
+    the tier-2 fallback pool.  ``0.0`` stays physical (it is not positive).
+    """
+    if affinity is None:
+        return False
+    try:
+        value = float(affinity)
+    except (TypeError, ValueError):
+        return False
+    return value <= FULL_LIBRARY_AFFINITY_MAX and value < FULL_LIBRARY_AFFINITY_SENTINEL
+
+
+def _fmt_num(value: float | None, digits: int = 3) -> str:
+    """Fixed-decimal rendering of a numeric cell; empty string for missing.
+
+    Numeric cells deliberately bypass :func:`_csv_safe`: it would prefix a
+    negative affinity (``-8.5``) with an apostrophe and turn the column into
+    text for every downstream consumer.
+    """
+    if value is None:
+        return ""
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def classify_full_library_status(
+    ligand_id: str,
+    tier1_affinity: float | None,
+    has_tier2: bool,
+    has_tier3: bool,
+    dock_failed_ids: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Derive the per-ligand ``Status`` cell (priority order).
+
+    * ``dock_failed``          - tier-1 affinity missing / >= 900 sentinel, the
+                                  runner flagged the ligand as a failed dock, or
+                                  the affinity is positive (``> 0 kcal/mol``): a
+                                  positive binding free energy is not a score and
+                                  is routed to ``dock_failed`` at runtime, so the
+                                  export must not present it as a molecule that
+                                  merely "reached tier 1".
+    * ``tier3`` / ``tier2`` / ``tier1_only`` - deepest tier the ligand reached.
+    """
+    if not _tier1_affinity_is_valid(tier1_affinity) or str(ligand_id) in dock_failed_ids:
+        return STATUS_DOCK_FAILED
+    if not _affinity_is_physical(tier1_affinity):
+        return STATUS_DOCK_FAILED
+    if has_tier3:
+        return STATUS_TIER3
+    if has_tier2:
+        return STATUS_TIER2
+    return STATUS_TIER1_ONLY
+
+
+def export_full_library_csv(
+    checkpoint_state: CheckpointState | dict[int, dict[str, dict[str, Any]]],
+    ligand_dict: dict[str, PreparedLigand] | None,
+    out_path: Path,
+    dock_failed_ids: set[str] | frozenset[str] = frozenset(),
+) -> tuple[Path, int]:
+    """Export one row per docked ligand (``full_library_scores.csv``, P0a-2).
+
+    The row set is exactly the tier-1 checkpoint records - i.e. every molecule
+    that was actually docked, which is what /verify T5 and the P0a acceptance
+    rule ("rows == checkpoint tier-1 records") expect.  Ligands without a tier-1
+    record (run aborted before docking them) are *not* invented here; they stay
+    in ``funnel.csv`` as the ``aborted`` bucket.
+
+    Tier-2 / tier-3 columns come from the respective checkpoint tiers so a
+    molecule eliminated by the tier-2 ratio cut still carries its multi-seed
+    score.  Text columns go through :func:`_csv_safe`; numeric columns do not.
+
+    File encoding is UTF-8 **with BOM** and every field is quoted
+    (``csv.QUOTE_ALL``): Excel would otherwise rewrite a purely numeric-looking
+    ligand id (``40091e33`` -> ``4.01E+37``) and silently destroy the join key to
+    the delivery tables.  Quoting the text id columns is the plan's prescribed
+    defence; it deliberately does *not* use the ``="id"`` trick, which would make
+    every id unparseable for pandas/R/``verify``.  Numeric cells stay fixed-decimal
+    plain numbers (``_fmt_num``), so ``float(cell)`` still works for every reader
+    that honours the quoting (the BOM is consumed by ``encoding="utf-8-sig"``).
+    """
+    by_tier = checkpoint_state if isinstance(checkpoint_state, dict) else {}
+    tier1: dict[str, dict[str, Any]] = dict(by_tier.get(1, {}) or {})
+    tier2: dict[str, dict[str, Any]] = dict(by_tier.get(2, {}) or {})
+    tier3: dict[str, dict[str, Any]] = dict(by_tier.get(3, {}) or {})
+    ligs = ligand_dict or {}
+    failed_ids = {str(x) for x in (dock_failed_ids or ())}
+
+    rows: list[tuple[tuple[int, float, str], list[str]]] = []
+    for lig_id in sorted(tier1):
+        rec = tier1[lig_id] or {}
+        raw_aff = rec.get("affinity")
+        try:
+            aff1: float | None = float(raw_aff) if raw_aff is not None else None
+        except (TypeError, ValueError):
+            aff1 = None
+        rec2 = tier2.get(lig_id) or {}
+        rec3_present = lig_id in tier3
+        status = classify_full_library_status(lig_id, aff1, bool(rec2), rec3_present, failed_ids)
+
+        lig = ligs.get(lig_id)
+        if lig is None:
+            name, dtype, parent_id, parent_ids = lig_id, "original", None, []
+        else:
+            name = getattr(lig, "name", None) or lig_id
+            dtype = getattr(lig, "derivative_type", "original") or "original"
+            parent_id = getattr(lig, "parent_id", None)
+            # ``parent_ids`` is added by P0b-7; until then a ligand has at most its
+            # single ``parent_id``.  Always a JSON array so the cell is machine
+            # parseable (``[]`` for an original molecule, never an empty string).
+            parent_ids = list(getattr(lig, "parent_ids", None) or [])
+            if not parent_ids and parent_id:
+                parent_ids = [str(parent_id)]
+
+        aff2_mean = rec2.get("affinity_mean")
+        aff2_std = rec2.get("affinity_std")
+        rmsd = rec2.get("pose_rmsd_seed")
+        converged = rec2.get("is_converged")
+
+        row = [
+            _csv_safe(lig_id),
+            _csv_safe(name or ""),
+            _csv_safe(dtype or "original"),
+            _csv_safe(parent_id or ""),
+            _csv_safe(json.dumps([str(x) for x in parent_ids], ensure_ascii=False)),
+            _fmt_num(aff1),
+            _fmt_num(aff2_mean),
+            _fmt_num(aff2_std),
+            _fmt_num(rmsd),
+            "" if converged is None else (1 if converged else 0),
+            1 if rec3_present else 0,
+            _csv_safe(status),
+        ]
+        # Sort: physical scores ascending (best first); failed / positive "scores"
+        # go to the bottom (they are not results, so they must not outrank one).
+        sort_aff = aff1 if _affinity_is_physical(aff1) else float("inf")
+        rows.append(((0 if sort_aff != float("inf") else 1, sort_aff, lig_id), row))
+
+    rows.sort(key=lambda item: item[0])
+
+    n_missing_meta = sum(1 for lid in tier1 if lid not in ligs)
+    if n_missing_meta:
+        log.warning(
+            "full_library_scores.csv: %d tier-1 ligand(s) have no PreparedLigand metadata "
+            "(Name/Derivative_Type fall back to the ligand id / 'original')",
+            n_missing_meta,
+        )
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # UTF-8 BOM + QUOTE_ALL: see the docstring - the BOM is what makes Excel read
+    # the file as UTF-8, QUOTE_ALL keeps every text id in one quoted cell.
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_ALL)
+        writer.writerow(list(FULL_LIBRARY_CSV_COLUMNS))
+        for _, row in rows:
+            writer.writerow(row)
+    log.info(
+        "full_library_scores.csv: exported %d row(s) from %d tier-1 checkpoint record(s) -> %s",
+        len(rows),
+        len(tier1),
+        out_path,
+    )
+    return out_path, len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Chemotype-stratified funnel retention (P0a-3, plan v2 §4.3 ④)
+# ---------------------------------------------------------------------------
+
+CHEMOTYPE_PLAIN = "plain"
+CHEMOTYPE_GLYCOSIDE = "glycoside"
+CHEMOTYPE_AGLYCONE = "aglycone"
+CHEMOTYPE_MACROCYCLE = "macrocycle"
+
+#: Reporting order of the chemotype table (one row per class, always present so a
+#: zero-retention class is visible instead of silently missing).
+CHEMOTYPE_ORDER: tuple[str, ...] = (
+    CHEMOTYPE_PLAIN,
+    CHEMOTYPE_GLYCOSIDE,
+    CHEMOTYPE_AGLYCONE,
+    CHEMOTYPE_MACROCYCLE,
+)
+
+#: A ring with at least this many atoms is a macrocycle (the MKK4 run's 101
+#: ``>= 12``-membered rings were the ones Meeko broke and the engines mangled).
+MACROCYCLE_MIN_RING_SIZE = 12
+
+#: ``funnel_by_chemotype.csv`` header (P0a-3).  ``N_*`` are molecule counts,
+#: ``Retention_*`` are ``N_x / N_Input`` as fixed-decimal numbers (empty when
+#: ``N_Input == 0`` so the cell never becomes a bogus 0/0).
+FUNNEL_BY_CHEMOTYPE_COLUMNS: tuple[str, ...] = (
+    "Chemotype",
+    "N_Input",
+    "N_Tier1_Scored",
+    "N_Tier2_Scored",
+    "N_Tier3_Scored",
+    "N_Delivered",
+    "N_Dock_Failed",
+    "N_Eliminated",
+    "Retention_Tier1",
+    "Retention_Tier2",
+    "Retention_Tier3",
+    "Retention_Delivered",
+)
+
+#: Complete ``eliminated_by`` vocabulary written to ``eliminated.jsonl``.  A
+#: resume only accepts these values back from the ledger: an unknown reason is a
+#: corrupt/hand-edited line, and inventing vocabulary from it would silently widen
+#: the audit contract.
+ELIMINATED_BY_VOCABULARY: frozenset[str] = frozenset(
+    {
+        "tier1_sile",
+        "tier2_strain",
+        "tier2_convergence",
+        "tier2_ratio",
+        "dock_failed",
+        "posecheck_bond_length",
+        "posecheck_unavailable",
+        "prep_timeout",
+    }
+)
+
+#: ``eliminated_by`` values that describe a funnel / QC elimination.  A
+#: ``dock_failed`` molecule is *not* an elimination: it was never scored, and it
+#: already has its own column + funnel bucket.
+FUNNEL_ELIMINATED_BY: frozenset[str] = ELIMINATED_BY_VOCABULARY - {"dock_failed"}
+
+
+@lru_cache(maxsize=8192)
+def _largest_ring_size(smiles: str) -> int:
+    """Size of the largest ring in ``smiles`` (0 when it cannot be parsed)."""
+    if not smiles:
+        return 0
+    try:
+        mol = Chem.MolFromSmiles(smiles)
+    except Exception:  # 降级兜底 - chemotype reporting must never break a run
+        return 0
+    if mol is None:
+        return 0
+    rings = mol.GetRingInfo().AtomRings()
+    return max((len(ring) for ring in rings), default=0)
+
+
+def classify_chemotype(lig: PreparedLigand | None, ligand_id: str = "") -> str:
+    """Bucket one ligand into ``plain / glycoside / aglycone / macrocycle``.
+
+    Precedence is ``aglycone > glycoside > macrocycle > plain``, and each level
+    consults both the metadata and the id suffix the library writes
+    (``<hex>_glycoside`` / ``<hex>_aglycone``): the derivative marker is
+    authoritative for aglycones (they are derived *from* a glycoside and would
+    otherwise be double-counted), a sugar-bearing ligand stays a glycoside, and a
+    large ring without either feature is a macrocycle.  A molecule with two
+    features is counted exactly once, so the class counts always sum to the input.
+    """
+    lid = str(ligand_id or "")
+    derivative = getattr(lig, "derivative_type", "original") if lig is not None else "original"
+    profile = getattr(lig, "qc_profile", None) if lig is not None else None
+
+    # Each level consults *both* the metadata and the id suffix the library
+    # writes (``<hex>_glycoside`` / ``<hex>_aglycone``): a manifest can be
+    # metadata-light or carry a stale ``is_glycoside`` flag, and the suffix is
+    # the only signal that survives that gap.  The suffix tests must therefore
+    # sit *before* the ring test - that test returns, and used to swallow every
+    # suffix signal for macrocyclic ligands (P0b-6 / t7).
+    if derivative == "aglycone" or lid.endswith("_aglycone"):
+        return CHEMOTYPE_AGLYCONE
+    if bool(getattr(profile, "is_glycoside", False)) or lid.endswith("_glycoside"):
+        return CHEMOTYPE_GLYCOSIDE
+    if lig is not None and (
+        _largest_ring_size(getattr(lig, "smiles", None) or "") >= MACROCYCLE_MIN_RING_SIZE
+    ):
+        return CHEMOTYPE_MACROCYCLE
+    return CHEMOTYPE_PLAIN
+
+
+def _fmt_rate(numerator: int, denominator: int, digits: int = 4) -> str:
+    if denominator <= 0:
+        return ""
+    return f"{numerator / denominator:.{digits}f}"
+
+
+def export_funnel_by_chemotype_csv(
+    checkpoint_state: CheckpointState | dict[int, dict[str, dict[str, Any]]],
+    ligand_dict: dict[str, PreparedLigand] | None,
+    out_path: Path,
+    delivered_ids: set[str] | frozenset[str] | None = None,
+    dock_failed_ids: set[str] | frozenset[str] | None = None,
+    eliminated_by: dict[str, str] | None = None,
+) -> tuple[Path, int]:
+    """Write per-chemotype retention rates (``funnel_by_chemotype.csv``, P0a-3).
+
+    The table answers the question the MKK4 post-mortem could not: *at which
+    stage does each chemotype disappear?*  For that run the answer was "完整糖苷
+    Top 100 存活 0/100", but with no chemotype-stratified ledger the cause could
+    only be inferred.  One row per chemotype (all four always present), counts from
+    the checkpoint + the elimination ledger, rates as ``count / N_Input``.
+    """
+    by_tier = checkpoint_state if isinstance(checkpoint_state, dict) else {}
+    tier1: dict[str, dict[str, Any]] = dict(by_tier.get(1, {}) or {})
+    tier2: dict[str, dict[str, Any]] = dict(by_tier.get(2, {}) or {})
+    tier3: dict[str, dict[str, Any]] = dict(by_tier.get(3, {}) or {})
+    ligs = ligand_dict or {}
+    delivered = {str(x) for x in (delivered_ids or ())}
+    failed = {str(x) for x in (dock_failed_ids or ())}
+    eliminated = dict(eliminated_by or {})
+
+    chemotype_of: dict[str, str] = {
+        str(lid): classify_chemotype(lig, str(lid)) for lid, lig in ligs.items()
+    }
+
+    def _bucket(ligand_id: str) -> str:
+        # A tier-1 record without PreparedLigand metadata (manifest gap) is still
+        # counted: classify from the id suffix instead of dropping the row.
+        return chemotype_of.get(str(ligand_id)) or classify_chemotype(None, str(ligand_id))
+
+    counts: dict[str, dict[str, int]] = {
+        name: {
+            "input": 0,
+            "tier1": 0,
+            "tier2": 0,
+            "tier3": 0,
+            "delivered": 0,
+            "failed": 0,
+            "eliminated": 0,
+        }
+        for name in CHEMOTYPE_ORDER
+    }
+    for lid in ligs:
+        counts[_bucket(lid)]["input"] += 1
+    for lid in tier1:
+        counts[_bucket(lid)]["tier1"] += 1
+    for lid in tier2:
+        counts[_bucket(lid)]["tier2"] += 1
+    for lid in tier3:
+        counts[_bucket(lid)]["tier3"] += 1
+    for lid in delivered:
+        counts[_bucket(lid)]["delivered"] += 1
+    for lid in failed:
+        counts[_bucket(lid)]["failed"] += 1
+    for lid, reason in eliminated.items():
+        if reason in FUNNEL_ELIMINATED_BY:
+            counts[_bucket(lid)]["eliminated"] += 1
+
+    rows: list[list[str]] = []
+    for name in CHEMOTYPE_ORDER:
+        c = counts[name]
+        rows.append(
+            [
+                name,
+                str(c["input"]),
+                str(c["tier1"]),
+                str(c["tier2"]),
+                str(c["tier3"]),
+                str(c["delivered"]),
+                str(c["failed"]),
+                str(c["eliminated"]),
+                _fmt_rate(c["tier1"], c["input"]),
+                _fmt_rate(c["tier2"], c["input"]),
+                _fmt_rate(c["tier3"], c["input"]),
+                _fmt_rate(c["delivered"], c["input"]),
+            ]
+        )
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_ALL)
+        writer.writerow(list(FUNNEL_BY_CHEMOTYPE_COLUMNS))
+        writer.writerows(rows)
+    log.info("funnel_by_chemotype.csv: %d chemotype row(s) -> %s", len(rows), out_path)
+    return out_path, len(rows)
+
+
 # ---------------------------------------------------------------------------
 # Main ScreeningRunner
 # ---------------------------------------------------------------------------
@@ -1288,6 +1887,33 @@ class ScreeningRunner:
         # crash, missing pose file or a >=900 sentinel affinity.  A set keeps the
         # count idempotent when a ligand is retried in a later tier.
         self._dock_failed_ids: set[str] = set()
+        # PoseCheck bond-length gate (P0a-4): candidates removed from the final
+        # table because the pose carried a bond-length issue.  A set keeps the
+        # count idempotent on resume; it feeds ``n_posecheck_gated`` and is
+        # *included in* ``n_funnel_filtered`` so the mass balance still closes.
+        self._posecheck_gated_ids: set[str] = set()
+        # P0b-6 macrocycle bookkeeping.
+        # * ``_pose_restore_notes``: ligand_id -> fail-closed reason for a
+        #   ``G0``/``CG0`` pose that could not be reconstructed (or whose rebuilt
+        #   topology contradicts the template).  It is surfaced on the
+        #   ``POSECHECK_qc_unavailable`` alert so the elimination says *why*.
+        # * ``_meeko_reconstructed_ids``: poses whose delivered molecule came
+        #   from the Meeko closed-ring rebuild; their GNINA ligand must be the
+        #   closed-ring SDF, never the ``G0`` PDBQT.
+        # * ``_routed_engine``: ligand_id -> engine that actually docked it, so
+        #   the routing decision is auditable per molecule.
+        self._pose_restore_notes: dict[str, str] = {}
+        self._meeko_reconstructed_ids: set[str] = set()
+        self._routed_engine: dict[str, str] = {}
+        self._vina_engine: DockEngine | None = None
+        #: ligand_id -> does its prepared PDBQT actually carry G0/CG0?  Meeko only
+        #: closes rings >= 12, so a 7-11-membered ring keeps its pseudo atoms and
+        #: must be docked by Vina even though it is not a macrocycle.
+        self._requires_vina_cache: dict[str, bool] = {}
+        # P0a-3 elimination ledger (ligand_id -> eliminated_by).  First reason wins
+        # so a molecule appears in exactly one elimination bucket; it backs the
+        # chemotype retention table and is mirrored into ``eliminated.jsonl``.
+        self._eliminated_by: dict[str, str] = {}
         self._library_manifest_meta: dict[str, Any] = {}
 
         # Resolve engine
@@ -1387,7 +2013,14 @@ class ScreeningRunner:
         # T12-F3: reusing --out after a crash must not leave the previous run's
         # delivery package behind - a stale funnel.csv / screening_results.csv next
         # to an aborted run reads as "this run finished".
-        for stale in (self.out_dir / "funnel.csv", self.out_dir / "screening_results.csv"):
+        # (P0a-2) full_library_scores.csv belongs to the same delivery set.
+        # (P0a-3) funnel_by_chemotype.csv is part of the same delivery set too.
+        for stale in (
+            self.out_dir / "funnel.csv",
+            self.out_dir / "screening_results.csv",
+            self.out_dir / "full_library_scores.csv",
+            self.out_dir / "funnel_by_chemotype.csv",
+        ):
             try:
                 stale.unlink(missing_ok=True)
             except OSError as unlink_exc:  # read-only dir: the abort itself still wins
@@ -1468,6 +2101,7 @@ class ScreeningRunner:
         return {
             "aborted": sorted(self._aborted_ids),
             "failed": sorted(self._dock_failed_ids),
+            "posecheck_gated": sorted(self._posecheck_gated_ids),
         }
 
     def _abandoned_ligand_ids(self) -> list[str]:
@@ -1484,14 +2118,287 @@ class ScreeningRunner:
             log.warning("Could not read checkpoint while accounting aborts: %s", exc)
         return [lid for lid in self.ligand_dict if lid not in processed]
 
-    def _mark_dock_failed(self, ligand_id: str) -> None:
+    def _mark_dock_failed(self, ligand_id: str, reason: str | None = None) -> None:
         """Records a genuine docking failure (engine crash / no pose / 999 sentinel).
 
         Deliberately separate from funnel ratio cut-offs and QC rejections: those
         are counted as ``n_funnel_filtered`` so "正常淘汰" never masquerades as
         "对接程序失败" (report P1-6.1).
+
+        ``reason`` documents *why* inside the elimination ledger.  The plan's
+        ``unphysical_positive`` case goes through here with
+        ``reason="unphysical_positive"``: a positive binding free energy is a
+        failed dock (contract §三), not a molecule that merely reached tier 1, and
+        it must therefore leave convergence/SILE/the tier-2 fallback pool too - not
+        only the exported ``Status`` cell.
         """
-        self._dock_failed_ids.add(str(ligand_id))
+        lig_id = str(ligand_id)
+        already = lig_id in self._dock_failed_ids
+        self._dock_failed_ids.add(lig_id)
+        if not already:
+            detail: dict[str, Any] = {"reason": reason} if reason else {}
+            self._record_eliminated(lig_id, "dock_failed", detail)
+
+    def _reject_unphysical_affinity(self, ligand_id: str, affinity: float | None) -> bool:
+        """Route a non-physical affinity into ``dock_failed`` (P0a-3). Returns True
+        when the value is not a usable score, so the caller must keep the molecule
+        out of ranking/convergence.
+
+        One helper for every path - fresh dock, GPU batch, checkpoint resume,
+        single-tier - so "positive affinity = failed dock" (contract §三) cannot
+        drift between the workers and the resume path.  The MKK4 tier-1 ledger held
+        176 records with ``0 < affinity < 900`` (max +349.6 kcal/mol) that used to
+        participate in convergence, SILE ranking and statistics.
+        """
+        if _affinity_is_physical(affinity):
+            return False
+        reason = "sentinel_or_missing_pose"
+        try:
+            if affinity is not None and float(affinity) > FULL_LIBRARY_AFFINITY_MAX:
+                reason = "unphysical_positive"
+        except (TypeError, ValueError):
+            reason = "unreadable_affinity"
+        self._mark_dock_failed(ligand_id, reason=reason)
+        return True
+
+    def _record_eliminated(
+        self,
+        ligand_id: str,
+        eliminated_by: str,
+        detail: dict[str, Any] | None = None,
+        tier: int | None = None,
+    ) -> None:
+        """Record one per-ligand elimination (P0a-3) - first reason wins.
+
+        The ledger is the only place the MKK4 run could have answered "was the
+        glycoside rejected by strain, SILE or convergence?".  Writing it must never
+        break a screening run, so every failure path is swallowed with a warning.
+        """
+        lig_id = str(ligand_id)
+        ledger = getattr(self, "_eliminated_by", None)
+        if ledger is None:
+            ledger = {}
+            self._eliminated_by = ledger
+        if lig_id in ledger:
+            return
+        ledger[lig_id] = str(eliminated_by)
+        checkpoint = getattr(self, "checkpoint", None)
+        if checkpoint is None:
+            return
+        payload = dict(detail or {})
+        if tier is not None:
+            payload.setdefault("tier", tier)
+        try:
+            checkpoint.record_eliminated(lig_id, eliminated_by, payload)
+        except Exception as exc:  # 降级兜底 - the ledger must never break the run
+            log.warning("Could not write eliminated ledger for %s: %s", lig_id, exc)
+
+    # ------------------------------------------------------------------
+    # P0b-6 macrocycle routing
+    # ------------------------------------------------------------------
+
+    def _ensure_macrocycle_state(self) -> None:
+        """Initialise the P0b-6 bookkeeping if this runner skipped ``__init__``.
+
+        ``__init__`` always sets these; focused unit tests build a runner with
+        ``object.__new__`` and set only the attributes they need, so the accessors
+        must not explode on the missing ones.
+        """
+        if not hasattr(self, "_pose_restore_notes"):
+            self._pose_restore_notes = {}
+        if not hasattr(self, "_meeko_reconstructed_ids"):
+            self._meeko_reconstructed_ids = set()
+        if not hasattr(self, "_routed_engine"):
+            self._routed_engine = {}
+        if not hasattr(self, "_requires_vina_cache"):
+            self._requires_vina_cache = {}
+        if not hasattr(self, "_vina_engine"):
+            self._vina_engine = None
+
+    def _macrocycle_mode(self) -> str:
+        """Validated ``--macrocycle-mode`` of this run (fail closed on bad values)."""
+        return normalize_macrocycle_mode(getattr(self.config, "macrocycle_mode", None))
+
+    def _ligand_is_macrocycle(self, lig: PreparedLigand) -> bool:
+        """``largest_ring_size(smiles) >= 12`` (the project's macrocycle definition)."""
+        return is_macrocycle(getattr(lig, "smiles", None))
+
+    def _ligand_requires_vina(self, lig: PreparedLigand) -> bool:
+        """True when the prepared PDBQT carries a ``G0``/``CG0`` pseudo atom.
+
+        This is the *actual* compatibility fact, which the ring-size test cannot
+        see: Meeko opens every ring in its 7-33 window, so a cycloheptane ligand
+        is ``is_macrocycle=False`` yet still only Vina-dockable.  Unreadable file
+        -> conservatively True (Vina reads both forms; Uni-Dock does not).
+        """
+        self._ensure_macrocycle_state()
+        cached = self._requires_vina_cache.get(lig.id)
+        if cached is not None:
+            return cached
+        path = getattr(lig, "pdbqt_path", None)
+        if not path:
+            self._requires_vina_cache[lig.id] = True
+            return True
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            log.warning("Could not inspect %s for G0/CG0 (%s); assuming Vina-only", path, exc)
+            self._requires_vina_cache[lig.id] = True
+            return True
+        requires = pdbqt_has_glue_atoms(text)
+        self._requires_vina_cache[lig.id] = requires
+        return requires
+
+    def _engine_name_for_ligand(self, lig: PreparedLigand) -> str:
+        """Engine name that must dock ``lig`` under the configured mode.
+
+        ``flexible`` -> Vina for **every** ligand (the ring-opened poses are only
+        Vina-dockable); ``auto-split`` -> Vina for macrocycles; ``rigid`` -> the
+        user's primary engine.  In every mode a ligand whose PDBQT still carries
+        ``G0``/``CG0`` goes to Vina.  Never derive this from
+        ``mode_routes_macrocycles_to_vina`` alone: that predicate answers only the
+        macrocycle question and would send a ``flexible`` run's non-macrocycles to
+        the GPU engine.
+        """
+        return engine_for_ligand(
+            self._macrocycle_mode(),
+            self._ligand_is_macrocycle(lig),
+            self.engine.manifest.name,
+            self._ligand_requires_vina(lig),
+        )
+
+    def _vina_fallback_engine(self) -> DockEngine:
+        """The Vina adapter used when a ligand is routed off the primary engine."""
+        self._ensure_macrocycle_state()
+        if self._vina_engine is None:
+            found = get_engine("vina")
+            self._vina_engine = found if found is not None else VinaEngine()
+        return self._vina_engine
+
+    def _engine_for_ligand(self, lig: PreparedLigand) -> DockEngine:
+        name = self._engine_name_for_ligand(lig)
+        if name == self.engine.manifest.name:
+            return self.engine
+        return self._vina_fallback_engine()
+
+    def _use_native_batch(self) -> bool:
+        """Native GPU batching, except in ``flexible`` mode (Vina only)."""
+        return self._engine_has_native_batch() and not mode_uses_vina_only(self._macrocycle_mode())
+
+    def _partition_by_engine(
+        self, items: list[PreparedLigand]
+    ) -> tuple[list[PreparedLigand], list[PreparedLigand]]:
+        """Split items into (primary-engine, routed-to-Vina) lists."""
+        primary: list[PreparedLigand] = []
+        routed: list[PreparedLigand] = []
+        for lig in items:
+            if self._engine_name_for_ligand(lig) == self.engine.manifest.name:
+                primary.append(lig)
+            else:
+                routed.append(lig)
+        return primary, routed
+
+    def _routing_audit_for(self, lig: PreparedLigand) -> dict[str, Any]:
+        """Persistent per-ligand routing fields (P0b-6 hard rule 3)."""
+        self._ensure_macrocycle_state()
+        fields = routing_audit_fields(
+            self._macrocycle_mode(),
+            self._ligand_is_macrocycle(lig),
+            self.engine.manifest.name,
+            self._ligand_requires_vina(lig),
+        )
+        actual = self._routed_engine.get(lig.id)
+        if actual:
+            fields["routed_engine"] = actual
+        return fields
+
+    def _dock_batch_routed(
+        self,
+        items: list[PreparedLigand],
+        work_dir: Path,
+        box: Box,
+        params: DockParams,
+    ) -> dict[str, DockResult]:
+        """Batch-dock ``items`` on the engine each one is routed to.
+
+        ``auto-split`` keeps the primary (GPU) engine for non-macrocycles and docks
+        macrocycles on Vina **separately**; ``flexible`` sends everything to Vina
+        (the primary list is then empty).  A GPU batch failure propagates so the
+        caller's existing salvage/worker fallback still applies.
+        """
+        self._ensure_macrocycle_state()
+        primary, routed = self._partition_by_engine(items)
+        results: dict[str, DockResult] = {}
+        if primary:
+            primary_tuples = [(lig.id, Path(lig.pdbqt_path)) for lig in primary]
+            try:
+                batch_res = self.engine.dock_batch(
+                    self.receptor_pdbqt,
+                    primary_tuples,
+                    box,
+                    params,
+                    work_dir,
+                )
+            except Exception as exc:
+                # A crash in the primary (GPU) batch must not take the routed
+                # macrocycles down with it: they are docked by a different engine
+                # and are independently runnable.  Salvage whatever the primary
+                # already wrote (same semantics as the single-engine paths), then
+                # continue with the routed list.  Ligands with no salvaged pose
+                # stay missing and are marked dock_failed by the caller - the
+                # primary failure itself is not swallowed, it is logged.
+                batch_res = self._salvage_batch_results(primary_tuples, work_dir, box, params)
+                log.warning(
+                    "Primary batch failed (%s); salvaged %d/%d pose(s) and continuing "
+                    "with %d ligand(s) routed to Vina",
+                    exc,
+                    len(batch_res),
+                    len(primary),
+                    len(routed),
+                )
+            for lig in primary:
+                # Which engine was asked to dock it - the audit trail needs the
+                # attempt even when the batch crashed before writing a pose.
+                self._routed_engine[lig.id] = self.engine.manifest.name
+            results.update(batch_res)
+        if routed:
+            engine = self._vina_fallback_engine()
+            log.info(
+                "P0b-6: %d ligand(s) routed to %s (macrocycle-mode=%s)",
+                len(routed),
+                engine.manifest.name,
+                self._macrocycle_mode(),
+            )
+            failed_routed: list[PreparedLigand] = []
+            for lig in routed:
+                sub_dir = Path(work_dir) / f"dock_{lig.id}"
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                self._routed_engine[lig.id] = engine.manifest.name
+                try:
+                    results[lig.id] = engine.dock(
+                        self.receptor_pdbqt,
+                        Path(lig.pdbqt_path),
+                        box,
+                        params,
+                        sub_dir,
+                    )
+                except Exception as exc:  # one routed ligand must not kill the batch
+                    log.warning("Routed docking failed for %s: %s", lig.id, exc)
+                    failed_routed.append(lig)
+            if failed_routed:
+                # Same salvage semantics as the primary path, but the recovered
+                # DockResult must carry the *routed* engine (Vina), never the GPU.
+                salvaged = self._salvage_batch_results(
+                    [(lig.id, Path(lig.pdbqt_path)) for lig in failed_routed],
+                    Path(work_dir),
+                    box,
+                    params,
+                    engine_name=engine.manifest.name,
+                )
+                for lig_id, dock_res in salvaged.items():
+                    self._routed_engine[lig_id] = dock_res.engine
+                    results[lig_id] = dock_res
+        return results
 
     def _engine_has_native_batch(self) -> bool:
         """True only for engines with a *native* ``dock_batch`` implementation.
@@ -1515,12 +2422,68 @@ class ScreeningRunner:
     def _restore_pose_for_ligand(
         self, lig: PreparedLigand, pose_path: Path | str | None
     ) -> tuple[Chem.Mol | None, Path | None]:
-        """Loads a docked pose and restores bond orders from the ligand template."""
+        """Loads a docked pose and restores bond orders from the ligand template.
+
+        P0b-6: a pose carrying Meeko's ``G0``/``CG0`` pseudo atoms is rebuilt with
+        Meeko's native closed-ring reconstruction (``PDBQTMolecule(skip_typing=
+        True)`` + ``RDKitMolCreate``), which keeps the docked coordinates and
+        closes the opened ring.  That is what removes the old 2-D fallback (which
+        fabricated coplanar coordinates and produced fake internal clashes).
+
+        The fallback is **fail-closed**: when reconstruction fails or its topology
+        contradicts the ligand template, no substitute molecule is returned and the
+        reason is recorded for the PoseCheck alert.  A broken *geometry* is not a
+        broken topology - the 19.040 Å Virginiamycin pose still comes back
+        measurable and is rejected by the P0a-4 bond-length gate.
+        """
+        self._ensure_macrocycle_state()
         if pose_path is None:
             return None, None
         pose_file = Path(pose_path)
         if not pose_file.is_file():
             return None, None
+        try:
+            pose_text = pose_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None, None
+
+        if pdbqt_has_glue_atoms(pose_text):
+            decision = decide_macrocycle_pose_restore(pose_text, lig.smiles, lig.id)
+            if decision.measurable and decision.mol is not None:
+                self._pose_restore_notes.pop(lig.id, None)
+                self._meeko_reconstructed_ids.add(lig.id)
+                log.debug(
+                    "pose for %s rebuilt from G0/CG0 with Meeko (%d atoms, max bond %.2f A)",
+                    lig.id,
+                    decision.mol.GetNumAtoms(),
+                    decision.reconstruction.max_heavy_bond,
+                )
+                return _mark_real_pose_coords(decision.mol, True), pose_file
+            self._pose_restore_notes[lig.id] = decision.alert or (
+                f"MACROCYCLE_RECONSTRUCTION_FAILED {lig.id}: 大环 pose 无法闭环重建"
+            )
+            log.warning(
+                "Macrocycle pose for %s is unmeasurable (%s); not falling back to a "
+                "2-D template depiction",
+                lig.id,
+                decision.reason,
+            )
+            return None, pose_file
+
+        if is_macrocycle(getattr(lig, "smiles", None)):
+            # P0b-6 (t24): a *closed-ring* macrocycle pose carries no ``G0``/``CG0``
+            # (rigid preparation, or a GNINA output), so it used to fall through to
+            # ``restore_pose_mol_with_template`` below - whose 2-D template fallback
+            # rebuilt the molecule without the ring-closing bond and reported
+            # ``coords_are_real=False``.  That silently *repaired* the defect the
+            # gate exists to catch: the real Virginiamycin M1 break measured
+            # 2.0116 Å through that path instead of its true 19.0401 Å.
+            #
+            # A macrocycle pose is therefore always rebuilt on the template's
+            # connectivity from the engine's own coordinates (never from output
+            # atom order or output bonds), matching ``analysis.export``.
+            return self._restore_macrocycle_pose_from_template(lig, pose_file, pose_text)
+
         pose_mol = load_pose_mol(pose_file)
         restored = restore_pose_mol_with_template(
             pose_mol,
@@ -1528,6 +2491,71 @@ class ScreeningRunner:
             reference_pose_path=lig.pdbqt_path,
         )
         return restored, pose_file
+
+    def _restore_macrocycle_pose_from_template(
+        self, lig: PreparedLigand, pose_file: Path, pose_text: str
+    ) -> tuple[Chem.Mol | None, Path | None]:
+        """Rebuild a closed-ring macrocycle pose onto the ligand template (t24).
+
+        Same order as ``analysis.export._build_export_pose``: parse the engine
+        output, then map its coordinates onto the template's bonds.  Success
+        yields a molecule whose conformer *is* the docked geometry (so the
+        bond-length gate can measure a genuine 19.040 Å break); failure is
+        fail-closed - ``None`` plus a specific reason for the
+        ``POSECHECK_qc_unavailable`` gate - never a 2-D depiction.
+        """
+        pose_mol = None
+        try:
+            pose_mol = load_pose_mol(pose_text)
+        except Exception as exc:  # pragma: no cover - defensive
+            log.debug("macrocycle pose %s could not be parsed: %s", lig.id, exc)
+        if pose_mol is None or pose_mol.GetNumConformers() == 0:
+            self._pose_restore_notes[lig.id] = (
+                f"MACROCYCLE_TOPOLOGY_MISMATCH {lig.id}: 大环闭环输出无法解析为 3D 分子，"
+                "不得回退 2D 模板坐标"
+            )
+            log.warning(
+                "Macrocycle pose for %s is unparseable; refusing the 2-D template fallback",
+                lig.id,
+            )
+            return None, pose_file
+
+        try:
+            mapping = restore_with_template_connectivity(pose_mol, lig.smiles, lig.pdbqt_path)
+        except Exception as exc:  # pragma: no cover - defensive
+            mapping = None
+            reason = f"unexpected error: {exc}"
+        else:
+            reason = mapping.reason
+        if mapping is not None and mapping.ok and mapping.mol is not None:
+            self._pose_restore_notes.pop(lig.id, None)
+            log.debug(
+                "macrocycle pose for %s restored onto the template (%s mapping, max bond %.2f A)",
+                lig.id,
+                mapping.method,
+                mapping.max_bond_length,
+            )
+            return _mark_real_pose_coords(mapping.mol, True), pose_file
+
+        # Distinguish "the template geometry itself is unusable" (the caller's
+        # input problem) from "this pose does not match the template" (the
+        # engine's output problem).  Both are unmeasurable, but the audit trail
+        # should say which.
+        if reason in (TEMPLATE_MAP_NO_GEOMETRY, TEMPLATE_MAP_ATOM_COUNT, TEMPLATE_MAP_NOT_UNIQUE):
+            detail = f"模板拓扑映射失败（{reason}）"
+        else:
+            detail = f"模板映射失败（{reason or 'unknown error'}）"
+        self._pose_restore_notes[lig.id] = (
+            f"MACROCYCLE_TOPOLOGY_MISMATCH {lig.id}: {detail}；"
+            "大环闭环姿态坐标不可用于几何判定，不得回退 2D 模板坐标"
+        )
+        log.warning(
+            "Macrocycle pose for %s could not be mapped onto the template (%s); "
+            "failing closed instead of falling back to a 2-D depiction",
+            lig.id,
+            reason,
+        )
+        return None, pose_file
 
     def _pose_geometry_qc(
         self,
@@ -1540,9 +2568,31 @@ class ScreeningRunner:
         Returns ``(posebusters_ok, alerts)``.  Failures never abort the run: the
         reason is surfaced through the candidate ``Alerts`` column instead of the
         previous hard-coded "always pass" verdict.
+
+        An unreadable pose / a crashed ``check_pose`` is *not* a pass: it returns
+        ``False`` with a ``POSECHECK_qc_unavailable`` alert, and
+        :meth:`_posecheck_gate_blocks` turns that into a rejection under
+        ``posecheck_gate="error"`` (fail closed - "could not check" must never
+        silently release a pose the bond-length gate never saw).  ``"warn"`` keeps
+        the candidate and only logs, which is the documented degradation.
         """
-        if pose_mol is None or pose_mol.GetNumConformers() == 0:
-            return True, []
+        self._ensure_macrocycle_state()
+        if pose_mol is None:
+            # Fail closed: a pose that could not be restored (missing file, parse
+            # failure, template mismatch) was never measured, so "error" must not
+            # release it.  The alert is a qc_unavailable marker, not a bond_length
+            # finding - the caller gates it identically (task t17).
+            log.warning("Pose geometry QC unavailable for %s: no usable pose molecule", ligand_id)
+            # P0b-6: name the actual reason (reconstruction failed / topology
+            # mismatch) instead of a generic "no pose molecule", so the
+            # eliminated_by detail explains itself.
+            reason = self._pose_restore_notes.pop(ligand_id, None) or (
+                "姿态分子不可用（还原失败或缺少姿态文件）"
+            )
+            return False, [self._pose_qc_unavailable_alert(reason)]
+        if pose_mol.GetNumConformers() == 0:
+            log.warning("Pose geometry QC unavailable for %s: pose has no 3D conformer", ligand_id)
+            return False, [self._pose_qc_unavailable_alert("姿态分子没有 3D 构象")]
         try:
             base_dir = Path(work_dir) if work_dir is not None else self.out_dir
         except (TypeError, ValueError):
@@ -1551,22 +2601,198 @@ class ScreeningRunner:
         try:
             pose_sdf.parent.mkdir(parents=True, exist_ok=True)
             pose_sdf.write_text(Chem.MolToMolBlock(pose_mol), encoding="utf-8")
-        except Exception as exc:  # 降级兜底 - QC must never break screening
+        except Exception as exc:  # QC unavailable: reported, and gated by the caller
             log.warning("Could not export pose SDF for %s: %s", ligand_id, exc)
-            return True, []
+            return False, [self._pose_qc_unavailable_alert(f"无法写出姿态 SDF: {exc}")]
         try:
             pose_chk = check_pose(
                 pose_sdf,
                 box=self.config.box,
-                protein_pdb=self.protein_pdb,
+                protein_pdb=getattr(self, "protein_pdb", None),
             )
-        except Exception as exc:  # 降级兜底 - QC must never break screening
+        except Exception as exc:  # QC unavailable: reported, and gated by the caller
             log.warning("check_pose failed for %s: %s", ligand_id, exc)
-            return True, []
+            return False, [self._pose_qc_unavailable_alert(f"check_pose 执行失败: {exc}")]
         if pose_chk.ok:
             return True, []
         alerts = [f"POSECHECK_{issue.rule}: {issue.message}" for issue in pose_chk.issues]
+        if self._alerts_have_bond_length_issue(alerts):
+            # PoseBusters reports "bond_lengths failed" without the offending pair;
+            # re-run the builtin rule (same 1.9 Å ceiling) to name the atoms and the
+            # measured distance, so the rejection explains itself (P0a-4 acceptance:
+            # "19.05 Å 断键 ... 写明原因").
+            alerts.extend(self._builtin_bond_length_details(pose_sdf))
         return False, alerts
+
+    def _builtin_bond_length_details(self, pose_sdf: Path) -> list[str]:
+        """The builtin bond-length findings for one pose (atoms + distance)."""
+        try:
+            builtin = check_pose(pose_sdf, use_posebusters=False)
+        except Exception as exc:  # 降级兜底 - the PoseBusters verdict still stands
+            log.warning("Builtin bond-length detail check failed for %s: %s", pose_sdf, exc)
+            return []
+        details: list[str] = []
+        for issue in builtin.issues:
+            if "bond_length" not in str(issue.rule).lower():
+                continue
+            alert = f"POSECHECK_{issue.rule}: {issue.message}"
+            if alert not in details:
+                details.append(alert)
+        return details
+
+    def _pose_qc_unavailable_alert(self, reason: str) -> str:
+        """Alert for "the pose check could not run" - never silently a pass.
+
+        Kept as its own rule (not ``bond_length``): the pose was not measured, and
+        calling it a bond-length finding would misreport the reason.  The gate
+        treats it as blocking under ``error`` and as a warning under ``warn``.
+        """
+        return f"{self.POSECHECK_UNAVAILABLE_PREFIX}: 姿态几何检查不可用 ({reason})"
+
+    # ------------------------------------------------------------------
+    # PoseCheck bond-length gate (P0a-4, plan v2 §三)
+    # ------------------------------------------------------------------
+
+    #: ``Alerts`` prefix of a PoseCheck issue; the rule name follows it.
+    POSECHECK_ALERT_PREFIX = "POSECHECK_"
+    #: ``eliminated_by`` value written for a bond-length gate rejection.
+    POSECHECK_ELIMINATED_BY = "posecheck_bond_length"
+    #: Alert rule written when the pose check itself could not run (unreadable
+    #: pose, crashed ``check_pose``).  Under ``gate="error"`` this blocks: a pose
+    #: the gate never measured must not be released as "passed".
+    POSECHECK_UNAVAILABLE_PREFIX = "POSECHECK_qc_unavailable"
+    #: ``eliminated_by`` value for a fail-closed "pose could not be measured"
+    #: rejection (kept distinct from a measured bond-length failure; t17).
+    POSECHECK_UNAVAILABLE_ELIMINATED_BY = "posecheck_unavailable"
+
+    @staticmethod
+    def _alerts_with_bond_length_issue(alerts: list[str]) -> list[str]:
+        """Every bond-length PoseCheck alert (order preserved).
+
+        Only this *class* of PoseCheck issue is ever a gate.  The rule name is
+        matched case-insensitively on ``bond_length`` so it covers the builtin
+        ``bond_length`` rule and PoseBusters' ``bond_lengths`` /
+        ``mol-bond_lengths-*`` columns alike; every other rule (clash,
+        out_of_box, ``mol-inchi_...``, ...) stays an ``Alerts``-only warning.
+        """
+        found: list[str] = []
+        for alert in alerts or []:
+            if not isinstance(alert, str):
+                continue
+            if not alert.startswith(ScreeningRunner.POSECHECK_ALERT_PREFIX):
+                continue
+            rule = alert[len(ScreeningRunner.POSECHECK_ALERT_PREFIX) :].split(":", 1)[0]
+            if "bond_length" in rule.lower():
+                found.append(alert)
+        return found
+
+    @staticmethod
+    def _alerts_have_bond_length_issue(alerts: list[str]) -> str | None:
+        """The first bond-length PoseCheck alert, or ``None``."""
+        found = ScreeningRunner._alerts_with_bond_length_issue(alerts)
+        return found[0] if found else None
+
+    def _posecheck_gate_blocks(self, alerts: list[str]) -> str | None:
+        """Gate decision for one candidate: the blocking alert, or ``None``.
+
+        ``posecheck_gate="error"`` (default) blocks a candidate whose pose
+        carries a bond-length issue - the "Virginiamycin M1 19.05 Å broken bond"
+        failure mode must never reach Tier 3, the final table or an MD export.
+        It also blocks when the pose check itself could not run
+        (``POSECHECK_qc_unavailable``): "could not check" is not "passed".
+        ``"warn"`` restores the previous behaviour (alert only).  An unknown
+        value is treated as the strict default: a gate must fail closed.
+        """
+        gate = str(getattr(self.config, "posecheck_gate", "error") or "error").lower()
+        warn = gate == "warn"
+        if gate not in ("error", "warn"):
+            log.warning("Unknown posecheck_gate=%r; treating as 'error'", gate)
+        for alert in alerts or []:
+            if isinstance(alert, str) and alert.startswith(self.POSECHECK_UNAVAILABLE_PREFIX):
+                return None if warn else alert
+        bond_alerts = self._alerts_with_bond_length_issue(alerts)
+        if not bond_alerts:
+            return None
+        if warn:
+            return None
+        # Join every finding: the PoseBusters verdict plus the builtin detail that
+        # names the atom pair and the measured distance.
+        return " | ".join(bond_alerts)
+
+    def _gate_resumed_candidate(
+        self, lig: PreparedLigand, candidate: ScreeningCandidateRow
+    ) -> str | None:
+        """Re-run the pose gate for a candidate restored from the checkpoint (P0a-4).
+
+        Resume used to trust the stored row: ``_run_tier3`` appended it without
+        re-checking the pose, so a broken-bond candidate produced before the gate
+        existed (or under ``--posecheck-gate warn``) slipped into the final table
+        on ``--resume``.  The pose is reloaded from ``best_pose_path`` and passed
+        through the *same* ``_pose_geometry_qc`` + ``_posecheck_gate_blocks`` pair;
+        under ``warn`` the alerts are attached to the row and it is kept.
+
+        A candidate whose pose file is gone is *not* waved through: the same
+        fail-closed rule applies (``_pose_geometry_qc`` returns a
+        ``POSECHECK_qc_unavailable`` alert for an unrestorable pose), so under
+        ``error`` it is recorded as eliminated and stays out of the final table,
+        while ``warn`` keeps it with the alert attached (task t17).
+        """
+        pose_mol, pose_file = self._restore_pose_for_ligand(lig, candidate.best_pose_path)
+        if pose_mol is None:
+            log.warning(
+                "Tier 3 resume: no usable pose for %s (%s); gating as qc_unavailable",
+                candidate.ligand_id,
+                candidate.best_pose_path,
+            )
+        work_dir = pose_file.parent if pose_file is not None else self.out_dir
+        _, qc_alerts = self._pose_geometry_qc(candidate.ligand_id, pose_mol, work_dir)
+        for alert in qc_alerts:
+            if alert not in candidate.alerts:
+                candidate.alerts.append(alert)
+        return self._posecheck_gate_blocks(qc_alerts)
+
+    def _record_posecheck_gated(
+        self,
+        ligand_id: str,
+        blocking_alert: str,
+        tier: int,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Audit a PoseCheck gate rejection.
+
+        The ligand is counted in ``n_posecheck_gated`` (inside
+        ``n_funnel_filtered``) and written to the ``eliminated.jsonl`` ledger
+        through the shared :meth:`_record_eliminated` helper (P0a-3), so the gate
+        and the funnel share one ledger and one vocabulary.
+
+        ``eliminated_by`` distinguishes the two rejection classes: a measured
+        bond-length failure (``posecheck_bond_length``) versus a pose the gate
+        could not measure at all (``posecheck_unavailable``).  Both are fail-closed
+        rejections under ``error``; only the audit reason differs.
+        """
+        lig_id = str(ligand_id)
+        already = lig_id in self._posecheck_gated_ids
+        self._posecheck_gated_ids.add(lig_id)
+        unavailable = str(blocking_alert).startswith(self.POSECHECK_UNAVAILABLE_PREFIX)
+        eliminated_by = (
+            self.POSECHECK_UNAVAILABLE_ELIMINATED_BY
+            if unavailable
+            else self.POSECHECK_ELIMINATED_BY
+        )
+        log.warning(
+            "PoseCheck gate removed %s (tier %s, %s): %s",
+            lig_id,
+            tier,
+            eliminated_by,
+            blocking_alert,
+        )
+        if not already:
+            self._record_eliminated(
+                lig_id,
+                eliminated_by,
+                {"alert": blocking_alert, **(detail or {})},
+                tier=tier,
+            )
 
     def _emit_progress(
         self,
@@ -1608,6 +2834,19 @@ class ScreeningRunner:
         self._aborted_ids.clear()
         self._tier_truncated = {1: set(), 2: set(), 3: set()}
         self._tier_failed = {1: 0, 2: 0, 3: 0}
+        self._posecheck_gated_ids.clear()
+        self._eliminated_by.clear()
+
+        # P0a-2: ``--no-report-all`` means "do not produce this artefact", so a
+        # reused --out directory must not keep a previous run's table.  Removing the
+        # stale file here (before any docking) is what makes the flag a real export
+        # switch instead of a write-then-delete on this run's own product.
+        if not bool(getattr(self.config, "report_all", True)):
+            stale_full = self.out_dir / "full_library_scores.csv"
+            try:
+                stale_full.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove stale %s: %s", stale_full, exc)
 
         log.info(
             "Starting screening run in %s (engine=%s, resume=%s, tiered=%s)",
@@ -1616,6 +2855,10 @@ class ScreeningRunner:
             self.resume,
             self.config.enable_tiered_funnel,
         )
+        # P0b-6: state the routing policy up front, including "routing is not
+        # downstream usability" for auto-split/flexible - the plan requires that
+        # distinction to be visible rather than implied.
+        log.info("P0b-6 %s", routing_explanation(self._macrocycle_mode()))
 
         # Baseline loss accounting from prepared library if available
         if self.prepared_lib is not None:
@@ -1639,6 +2882,25 @@ class ScreeningRunner:
             if self.resume
             else CheckpointState({1: {}, 2: {}, 3: {}}, {})
         )
+
+        # P0a-3 / t17: the elimination ledger is append-only across resumes.  The
+        # checkpoint only carries scores, so without re-reading ``eliminated.jsonl``
+        # every earlier elimination would vanish from the chemotype retention table
+        # on a resumed run.  First reason wins (same rule as the in-memory ledger);
+        # the records stay out of ``checkpoint_state.by_id`` on purpose.
+        if self.resume:
+            try:
+                prior_eliminated = self.checkpoint.load_eliminated()
+            except Exception as exc:  # 降级兜底 - the ledger must never break a run
+                log.warning("Could not read eliminated.jsonl on resume: %s", exc)
+                prior_eliminated = {}
+            for lig_id, reason in prior_eliminated.items():
+                self._eliminated_by.setdefault(lig_id, reason)
+            if prior_eliminated:
+                log.info(
+                    "Resume: restored %d elimination record(s) from eliminated.jsonl",
+                    len(prior_eliminated),
+                )
 
         # Branch: Single-tier standard docking
         if not self.config.enable_tiered_funnel:
@@ -1755,8 +3017,9 @@ class ScreeningRunner:
                 run_dir = rec.get("run_dir", str(dock_dir / f"dock_{lig.id}"))
                 pose_file = _find_pose_file_in_dir(run_dir, lig.id)
                 affinity = float(rec.get("affinity", rec.get("affinity_mean", 0.0)))
-                if affinity >= 900.0:
-                    self._mark_dock_failed(lig.id)
+                # P0a-3: a resumed record can carry a positive "score" from an older
+                # run; it must land in dock_failed, not in the ranking.
+                self._reject_unphysical_affinity(lig.id, affinity)
                 results_by_id[lig.id] = {
                     "ligand": lig,
                     "affinity": affinity,
@@ -1784,7 +3047,7 @@ class ScreeningRunner:
                 exhaustiveness=8, num_modes=9, cpu=cpu_per_job, scoring="vina", seed=42
             )
 
-            if self._engine_has_native_batch():
+            if self._use_native_batch():
                 # GPU engines: chunked native dock_batch() dispatch (P1-4), never a
                 # per-molecule serial dock() loop on the GPU adapter.
                 self._run_single_tier_batch(
@@ -1845,7 +3108,9 @@ class ScreeningRunner:
             if lig.id not in results_by_id:
                 continue
             r = results_by_id[lig.id]
-            if r["affinity"] >= 900.0:
+            # P0a-3: only a physical (dG <= 0) score may become a candidate row;
+            # a positive value is a failed dock, not a hit.
+            if self._reject_unphysical_affinity(lig.id, r["affinity"]):
                 continue
             n_heavy = self._get_heavy_atom_count(lig)
             clogp = getattr(lig.qc_profile, "clogp", None) if lig.qc_profile else None
@@ -1873,6 +3138,17 @@ class ScreeningRunner:
             # Real PoseBusters / builtin geometry QC instead of a hard-coded True
             posebusters_ok, qc_alerts = self._pose_geometry_qc(lig.id, restored_mol, run_dir)
             alerts.extend(qc_alerts)
+            # P0a-4 bond-length gate: a physically broken pose never enters the
+            # final table (posecheck_gate="warn" keeps it as an alert only).
+            blocking_alert = self._posecheck_gate_blocks(qc_alerts)
+            if blocking_alert is not None:
+                self._record_posecheck_gated(
+                    lig.id,
+                    blocking_alert,
+                    tier=1,
+                    detail={"affinity": round(float(r["affinity"]), 3)},
+                )
+                continue
 
             cand = ScreeningCandidateRow(
                 rank=0,
@@ -1953,7 +3229,11 @@ class ScreeningRunner:
         if pose_file is None:
             pose_file = _find_pose_file_in_dir(fallback_run_dir, lig.id)
         if not dock_res.poses or top_aff >= 900.0:
-            self._mark_dock_failed(lig.id)
+            self._mark_dock_failed(lig.id, reason="sentinel_or_missing_pose")
+        else:
+            # P0a-3: positive affinity = failed dock (contract §三), same as the
+            # 999 sentinel path; it must not enter SILE or the candidate table.
+            self._reject_unphysical_affinity(lig.id, top_aff)
         n_heavy = self._get_heavy_atom_count(lig)
         clogp = getattr(lig.qc_profile, "clogp", None) if lig.qc_profile else None
         effs = compute_ligand_efficiencies(top_aff, n_heavy, clogp)
@@ -1965,6 +3245,7 @@ class ScreeningRunner:
             lle=float(effs["lle"] or 0.0),
             run_dir=run_dir,
             n_modes=len(dock_res.poses),
+            extra=self._routing_audit_for(lig),
         )
         return {
             "ligand": lig,
@@ -1980,7 +3261,10 @@ class ScreeningRunner:
         self,
         batch_tuples: list[tuple[str, Path]],
         batch_dir: Path,
-    ) -> dict[str, Any]:
+        box: Box,
+        params: DockParams,
+        engine_name: str | None = None,
+    ) -> dict[str, DockResult]:
         """Recover per-ligand results a batch left behind when it crashed mid-chunk.
 
         ``dock_batch`` writes ``dock_<id>/out.pdbqt`` per ligand as it goes, so a
@@ -1990,8 +3274,14 @@ class ScreeningRunner:
 
         Only files that actually parse are returned; anything else is left to the
         normal ``_mark_dock_failed`` path.
+
+        ``engine_name`` names the engine that wrote those poses.  It defaults to
+        this runner's primary engine, but a caller salvaging **routed** output
+        (Vina) must pass the routed engine so the result - and the
+        ``routed_engine`` audit field - never claims the GPU produced it.
         """
-        salvaged: dict[str, Any] = {}
+        actual_engine = engine_name or self.engine.manifest.name
+        salvaged: dict[str, DockResult] = {}
         for lig_id, _ in batch_tuples:
             pose_dir = batch_dir / f"dock_{lig_id}"
             out_file = pose_dir / "out.pdbqt"
@@ -2008,19 +3298,15 @@ class ScreeningRunner:
                 continue
             if not poses:
                 continue
-            salvaged[lig_id] = type(
-                "_Salvaged",
-                (),
-                {
-                    "engine": self.engine.manifest.name,
-                    "engine_version": getattr(self.engine, "version", "unknown"),
-                    "params": self.params,
-                    "box": self.box,
-                    "poses": poses,
-                    "log": f"salvaged after dock_batch failure ({out_file})",
-                    "run_dir": str(pose_dir),
-                },
-            )()
+            salvaged[lig_id] = DockResult(
+                engine=actual_engine,
+                engine_version=getattr(self.engine, "version", "unknown"),
+                params=params,
+                box=box,
+                poses=poses,
+                log=f"salvaged after dock_batch failure ({out_file})",
+                run_dir=str(pose_dir),
+            )
         if salvaged:
             log.info(
                 "salvaged %d/%d ligand(s) from a failed batch chunk",
@@ -2048,9 +3334,8 @@ class ScreeningRunner:
             batch_dir.mkdir(parents=True, exist_ok=True)
             batch_tuples = [(lig.id, Path(lig.pdbqt_path)) for lig in chunk]
             try:
-                batch_res = self.engine.dock_batch(
-                    self.receptor_pdbqt, batch_tuples, box, params, batch_dir
-                )
+                # P0b-6: route each ligand to its engine (auto-split/flexible).
+                batch_res = self._dock_batch_routed(chunk, batch_dir, box, params)
             except Exception as exc:  # 降级兜底 - engine failure must not abort it all
                 log.warning("Single-tier dock_batch failed (%s); isolating per ligand", exc)
                 # A chunk can die *after* some ligands already finished, and the
@@ -2058,7 +3343,7 @@ class ScreeningRunner:
                 # whole chunk was marked dock_failed, so completed work was silently
                 # discarded and re-docked on resume.  Salvage whatever the engine
                 # already wrote to disk before falling back.
-                batch_res = self._salvage_batch_results(batch_tuples, batch_dir)
+                batch_res = self._salvage_batch_results(batch_tuples, batch_dir, box, params)
             for lig in chunk:
                 if self._cancel_requested:
                     break
@@ -2094,8 +3379,12 @@ class ScreeningRunner:
                 rec = completed[lig.id]
                 run_dir = rec.get("run_dir", str(tier1_dir / f"dock_{lig.id}"))
                 affinity = float(rec.get("affinity", 0.0))
-                if affinity >= 900.0 or _find_pose_file_in_dir(run_dir, lig.id) is None:
-                    self._mark_dock_failed(lig.id)
+                if _find_pose_file_in_dir(run_dir, lig.id) is None:
+                    self._mark_dock_failed(lig.id, reason="missing_pose_file")
+                else:
+                    # P0a-3: sentinel *and* positive affinities from an older
+                    # checkpoint are failed docks on resume too.
+                    self._reject_unphysical_affinity(lig.id, affinity)
                 tier1_results.append(
                     {
                         "ligand": lig,
@@ -2118,15 +3407,15 @@ class ScreeningRunner:
         # 2. Dock pending items
         pending_ids = [lig.id for lig in pending_items]
         if pending_items and not self._cancel_requested:
-            if self._engine_has_native_batch():
+            if self._use_native_batch():
                 self._run_tier1_batch(pending_items, tier1_dir, tier1_results, total, t_start)
             else:
                 self._run_tier1_workers(pending_items, tier1_dir, tier1_results, total, t_start)
         self._record_tier_truncation(1, pending_ids, {r["ligand"].id for r in tier1_results})
         self._tier_failed[1] = len(self._dock_failed_ids)
 
-        # 3. Filter and sort by SILE
-        valid = [r for r in tier1_results if r["affinity"] < 900.0]
+        # 3. Filter and sort by SILE (P0a-3: only physical scores may rank)
+        valid = [r for r in tier1_results if _affinity_is_physical(r["affinity"])]
         valid.sort(key=lambda x: x["sile"], reverse=True)
 
         if not self.config.enable_tiered_funnel:
@@ -2136,7 +3425,34 @@ class ScreeningRunner:
         keep_ratio = self.config.tier1_keep_ratio
         k = max(1, min(len(valid), math.ceil(len(valid) * keep_ratio)))
         k = min(k, self.config.tier1_max_candidates)
+        if keep_ratio >= 1.0 and len(valid) > self.config.tier1_max_candidates:
+            log.warning(
+                "tier1 ratio 1.0 requested but %d candidates > max_candidates %d; "
+                "raise --tier1-max or rely on --report-all",
+                len(valid),
+                self.config.tier1_max_candidates,
+            )
         passed = valid[:k]
+        # P0a-3: every molecule the SILE cut-off dropped gets an explicit reason
+        # (``tier1_sile``) with the numbers the decision used.
+        passed_ids = {r["ligand"].id for r in passed}
+        for rank, row in enumerate(valid, start=1):
+            lig_id = row["ligand"].id
+            if lig_id in passed_ids:
+                continue
+            self._record_eliminated(
+                lig_id,
+                "tier1_sile",
+                {
+                    "sile": round(float(row.get("sile", 0.0)), 6),
+                    "rank": rank,
+                    "kept": k,
+                    "n_valid": len(valid),
+                    "tier1_keep_ratio": keep_ratio,
+                    "tier1_max_candidates": self.config.tier1_max_candidates,
+                },
+                tier=1,
+            )
         log.info("Tier 1 complete: %d/%d passed cutoff (k=%d)", len(passed), total, k)
         return passed
 
@@ -2168,8 +3484,11 @@ class ScreeningRunner:
                 raise
             top_aff = res.top_affinity if res.top_affinity is not None else 999.0
             run_dir = str(res.run_dir) if res.run_dir else str(sub_dir)
-            if not res.poses or top_aff >= 900.0:
-                self._mark_dock_failed(lig.id)
+            if not res.poses or top_aff >= FULL_LIBRARY_AFFINITY_SENTINEL:
+                self._mark_dock_failed(lig.id, reason="sentinel_or_missing_pose")
+            else:
+                # P0a-3: positive affinity = failed dock, never a tier-1 score.
+                self._reject_unphysical_affinity(lig.id, top_aff)
             n_heavy = self._get_heavy_atom_count(lig)
             clogp = getattr(lig.qc_profile, "clogp", None) if lig.qc_profile else None
             effs = compute_ligand_efficiencies(top_aff, n_heavy, clogp)
@@ -2181,6 +3500,7 @@ class ScreeningRunner:
                 lle=float(effs["lle"] or 0.0),
                 run_dir=run_dir,
                 n_modes=len(res.poses),
+                extra=self._routing_audit_for(lig),
             )
             return {
                 "ligand": lig,
@@ -2233,18 +3553,13 @@ class ScreeningRunner:
             if self._cancel_requested:
                 break
             chunk = pending[chunk_idx : chunk_idx + self.batch_size]
-            batch_tuples = [(lig.id, Path(lig.pdbqt_path)) for lig in chunk]
             batch_work_dir = work_dir / f"batch_{chunk_idx // self.batch_size}"
             batch_work_dir.mkdir(parents=True, exist_ok=True)
 
             try:
-                batch_res = self.engine.dock_batch(
-                    self.receptor_pdbqt,
-                    batch_tuples,
-                    box,
-                    params,
-                    batch_work_dir,
-                )
+                # P0b-6: auto-split routes macrocycles to Vina here; flexible
+                # sends the whole chunk to Vina (primary list empty).
+                batch_res = self._dock_batch_routed(chunk, batch_work_dir, box, params)
             except Exception as exc:
                 log.warning("Tier 1 dock_batch failed: %s; falling back to worker pool", exc)
                 self._run_tier1_workers(chunk, work_dir, results, total, t_start)
@@ -2267,8 +3582,11 @@ class ScreeningRunner:
                 pose_file = _find_pose_file_in_dir(run_dir, lig.id)
                 if pose_file is None:
                     pose_file = _find_pose_file_in_dir(batch_work_dir / f"dock_{lig.id}", lig.id)
-                if not dock_res or not dock_res.poses or top_aff >= 900.0:
-                    self._mark_dock_failed(lig.id)
+                if not dock_res or not dock_res.poses or top_aff >= FULL_LIBRARY_AFFINITY_SENTINEL:
+                    self._mark_dock_failed(lig.id, reason="sentinel_or_missing_pose")
+                else:
+                    # P0a-3: GPU-batch path applies the same positive-affinity rule.
+                    self._reject_unphysical_affinity(lig.id, top_aff)
                 n_heavy = self._get_heavy_atom_count(lig)
                 clogp = getattr(lig.qc_profile, "clogp", None) if lig.qc_profile else None
                 effs = compute_ligand_efficiencies(top_aff, n_heavy, clogp)
@@ -2280,6 +3598,7 @@ class ScreeningRunner:
                     lle=float(effs["lle"] or 0.0),
                     run_dir=run_dir,
                     n_modes=len(dock_res.poses) if dock_res else 0,
+                    extra=self._routing_audit_for(lig),
                 )
                 results.append(
                     {
@@ -2320,6 +3639,18 @@ class ScreeningRunner:
             lig = r["ligand"]
             if lig.id in completed:
                 rec = completed[lig.id]
+                mean_aff = float(rec.get("affinity_mean", r["affinity"]))
+                if rec.get("has_unphysical_seed"):
+                    # Resume parity with the fresh path: one positive seed made the
+                    # whole ligand a failed dock, even though the surviving-seed
+                    # mean below is physical.
+                    self._mark_dock_failed(lig.id, reason="unphysical_positive")
+                    continue
+                if not _affinity_is_physical(mean_aff):
+                    # P0a-3: a resumed tier-2 record whose mean is positive (or the
+                    # 999 sentinel) is a failed dock, not a result to converge on.
+                    self._reject_unphysical_affinity(lig.id, mean_aff)
+                    continue
                 seed_dirs = [
                     str(d) for d in (rec.get("seed_run_dirs") or [r.get("run_dir", "")]) if d
                 ]
@@ -2332,21 +3663,25 @@ class ScreeningRunner:
                 tier2_results.append(
                     {
                         "ligand": lig,
-                        "affinity_mean": float(rec.get("affinity_mean", r["affinity"])),
+                        "affinity_mean": mean_aff,
                         "affinity_std": float(rec.get("affinity_std", 0.0)),
                         "pose_rmsd_seed": rec.get("pose_rmsd_seed"),
                         "is_converged": bool(rec.get("is_converged", True)),
-                        "sile": r["sile"],
+                        "sile": float(rec.get("sile", r["sile"]) or 0.0),
+                        "le": float(rec.get("le", r.get("le", 0.0)) or 0.0),
+                        "n_heavy": rec.get("n_heavy"),
                         "run_dir": seed_dirs[0]
                         if seed_dirs
                         else r.get("run_dir", str(tier2_dir / f"dock_{lig.id}")),
                         "seed_run_dirs": seed_dirs,
                         "seed_affinities": seed_affs,
                         "affinity_seed0": seed_affs[0] if seed_affs else None,
-                        "affinity_corrected": None,
-                        "strain_energy": 0.0,
+                        # P0a-3 audit fields restored from the checkpoint so a resumed
+                        # run classifies its eliminations from the same evidence.
+                        "affinity_corrected": rec.get("affinity_corrected"),
+                        "strain_energy": float(rec.get("strain_energy", 0.0) or 0.0),
                         "best_pose_path": str(best_pose) if best_pose is not None else None,
-                        "is_strain_ok": True,
+                        "is_strain_ok": bool(rec.get("is_strain_ok", True)),
                     }
                 )
             else:
@@ -2361,7 +3696,7 @@ class ScreeningRunner:
         # 2. Multi-seed docking for pending items (native GPU batching or CPU pool)
         pending_ids = [row["ligand"].id for row in pending_items]
         if pending_items and not self._cancel_requested:
-            if self._engine_has_native_batch():
+            if self._use_native_batch():
                 self._run_tier2_batch(
                     pending_items, tier2_dir, tier2_results, total, t_start, box, seeds
                 )
@@ -2378,10 +3713,13 @@ class ScreeningRunner:
         self._tier_failed[2] = len(self._dock_failed_ids) - self._tier_failed[1]
 
         # 3. Convergence & Strain QC filtering (strict: no "pad up to 3" back door)
+        # P0a-3: only a usable row may converge - a physical (dG <= 0) mean *and* no
+        # failed-dock flag.  A ligand with one positive seed has a physical surviving
+        # mean but is still a failed dock, and used to slip through here.
         converged = [
             r
             for r in tier2_results
-            if r["affinity_mean"] < 900.0 and r["is_converged"] and r.get("is_strain_ok", True)
+            if self._tier2_row_is_usable(r) and r["is_converged"] and r.get("is_strain_ok", True)
         ]
         if not converged and tier2_results:
             # Only when *nothing* passed the strict QC: keep the single best penalised
@@ -2391,7 +3729,7 @@ class ScreeningRunner:
             # sentinel marks a failed dock; promoting one would put the same
             # molecule in both the dock_failed and docked_success buckets and make
             # the funnel claim a candidate it never measured (T18-F1).
-            fallback_pool = [r for r in tier2_results if r["affinity_mean"] < 900.0]
+            fallback_pool = [r for r in tier2_results if self._tier2_row_is_usable(r)]
             if not fallback_pool:
                 # Nothing usable at all: do not manufacture a candidate.  The funnel
                 # must report this honestly (dock_failed + filtered, no success).
@@ -2413,6 +3751,43 @@ class ScreeningRunner:
 
         converged.sort(key=lambda x: x["sile"], reverse=True)
 
+        # P0a-3: give every molecule tier 2 dropped an explicit ``eliminated_by``.
+        # Before this, the 65 MKK4 glycosides vanished between tier 2 and the final
+        # table with no way to tell strain from convergence from the ratio cut.
+        # A molecule without a physical mean is already ``dock_failed`` (recorded
+        # once at evaluation time), so it is not counted a second time here.
+        converged_ids = {r["ligand"].id for r in converged}
+        for row in tier2_results:
+            lig_id = row["ligand"].id
+            if lig_id in converged_ids or not self._tier2_row_is_usable(row):
+                # Already a failed dock (sentinel / positive seed): recorded once in
+                # the ``dock_failed`` bucket, never re-labelled as a QC elimination.
+                continue
+            if not row.get("is_converged", True):
+                self._record_eliminated(
+                    lig_id,
+                    "tier2_convergence",
+                    {
+                        "affinity_mean": round(float(row["affinity_mean"]), 6),
+                        "affinity_std": round(float(row.get("affinity_std", 0.0)), 6),
+                        "pose_rmsd_seed": row.get("pose_rmsd_seed"),
+                        "max_sigma_dG": self.config.max_sigma_dG,
+                        "max_rmsd_seed": self.config.max_rmsd_seed,
+                    },
+                    tier=2,
+                )
+            elif not row.get("is_strain_ok", True):
+                self._record_eliminated(
+                    lig_id,
+                    "tier2_strain",
+                    {
+                        "strain_energy": round(float(row.get("strain_energy", 0.0) or 0.0), 6),
+                        "affinity_corrected": row.get("affinity_corrected"),
+                        "max_strain_kcal": self.config.max_strain_kcal,
+                    },
+                    tier=2,
+                )
+
         if not self.config.enable_tiered_funnel:
             return converged
 
@@ -2421,11 +3796,51 @@ class ScreeningRunner:
         keep_ratio = self.config.tier2_keep_ratio
         k = max(1, min(len(converged), math.ceil(n_base * keep_ratio)))
         k = min(k, self.config.tier2_max_candidates)
+        if keep_ratio >= 1.0 and len(converged) > self.config.tier2_max_candidates:
+            log.warning(
+                "tier2 ratio 1.0 requested but %d candidates > max_candidates %d; "
+                "raise --tier2-max or rely on --report-all",
+                len(converged),
+                self.config.tier2_max_candidates,
+            )
         passed = converged[:k]
+        # P0a-3: the ratio/max-cap survivors cut here are ``tier2_ratio`` losses.
+        passed_ids = {r["ligand"].id for r in passed}
+        for rank, row in enumerate(converged, start=1):
+            lig_id = row["ligand"].id
+            if lig_id in passed_ids:
+                continue
+            self._record_eliminated(
+                lig_id,
+                "tier2_ratio",
+                {
+                    "sile": round(float(row.get("sile", 0.0)), 6),
+                    "rank": rank,
+                    "kept": k,
+                    "n_converged": len(converged),
+                    "tier2_keep_ratio": keep_ratio,
+                    "tier2_max_candidates": self.config.tier2_max_candidates,
+                },
+                tier=2,
+            )
         log.info("Tier 2 complete: %d/%d passed convergence & cutoff (k=%d)", len(passed), total, k)
         return passed
 
     # --- Tier 2 helpers -----------------------------------------------------
+
+    def _tier2_row_is_usable(self, row: dict[str, Any]) -> bool:
+        """May this tier-2 row be ranked/converged at all?
+
+        Requires a physical mean (``dG <= 0``) **and** that the ligand is not in
+        ``_dock_failed_ids``.  The second half matters for mixed-seed results: a
+        ligand whose seeds were ``[-8.0, +2.0, -8.1]`` keeps a physical mean, but
+        the positive seed already made it a failed dock (contract §三), so it must
+        not converge, rank by SILE, or be resurrected by the fallback pool.
+        """
+        lig_id = str(row["ligand"].id)
+        return (
+            _affinity_is_physical(row.get("affinity_mean")) and lig_id not in self._dock_failed_ids
+        )
 
     def _tier2_seed_from_dock_result(
         self,
@@ -2459,8 +3874,35 @@ class ScreeningRunner:
         pose_files: list[Path | None],
     ) -> dict[str, Any]:
         """Computes convergence, strain-corrected affinity and efficiencies for Tier 2."""
-        valid_affs = [a for a in affinities if a < 900.0]
-        valid_mols = [m for m in poses_mols if m is not None]
+        # P0a-3: a positive seed affinity is a failed dock - it must not enter the
+        # multi-seed mean/std, the convergence test or the strain-corrected SILE.
+        valid_affs = [a for a in affinities if _affinity_is_physical(a)]
+        # Poses are paired with their own affinity, so the strain is measured on a
+        # *physical* seed instead of whichever pose happens to be seed 0.
+        valid_mols = [
+            m for a, m in zip(affinities, poses_mols) if _affinity_is_physical(a) and m is not None
+        ]
+
+        # "Positive affinity = failed dock" applies to the *ligand*, not only to
+        # the seeds it is averaged over: one unphysical seed means the engine
+        # produced a non-result for this molecule, so it must not converge, rank
+        # by SILE or be resurrected by the tier-2 fallback (contract §三).
+        positive_seeds = [
+            a
+            for a in affinities
+            if a is not None and _tier1_affinity_is_valid(a) and a > FULL_LIBRARY_AFFINITY_MAX
+        ]
+        has_unphysical_seed = bool(positive_seeds)
+        if has_unphysical_seed:
+            self._mark_dock_failed(lig.id, reason="unphysical_positive")
+            log.warning(
+                "Tier 2: %s produced %d/%d positive seed affinity(ies) (max %.3f); "
+                "recorded as dock_failed and excluded from convergence/SILE",
+                lig.id,
+                len(positive_seeds),
+                len(affinities),
+                max(positive_seeds),
+            )
 
         if valid_affs:
             mean_aff, std_aff, mean_rmsd, is_conv = compute_multiseed_convergence(
@@ -2471,7 +3913,10 @@ class ScreeningRunner:
             )
         else:
             mean_aff, std_aff, mean_rmsd, is_conv = 999.0, 0.0, 999.0, False
-            self._mark_dock_failed(lig.id)
+            self._mark_dock_failed(
+                lig.id,
+                reason="unphysical_positive" if has_unphysical_seed else "sentinel_or_missing_pose",
+            )
 
         # Conformational strain & strain-corrected affinity (Task Fix 3.2.1)
         is_strain_ok = True
@@ -2511,8 +3956,13 @@ class ScreeningRunner:
             if pose_file is not None:
                 best_pose_path = str(pose_file)
                 break
-        affinity_seed0 = affinities[0] if affinities and affinities[0] < 900.0 else None
+        affinity_seed0 = (
+            affinities[0] if affinities and _affinity_is_physical(affinities[0]) else None
+        )
 
+        # P0a-3: persist the values the tier-2 decision used (strain, corrected
+        # affinity, strain verdict, SILE/LE/n_heavy) - without them the MKK4
+        # post-mortem could not tell strain from convergence from the ratio cut.
         self.checkpoint.record_tier2(
             ligand_id=lig.id,
             affinity_mean=mean_aff,
@@ -2521,6 +3971,13 @@ class ScreeningRunner:
             is_converged=is_conv,
             seed_affinities=affinities,
             seed_run_dirs=seed_dirs,
+            strain_energy=strain_e,
+            affinity_corrected=corr_aff,
+            is_strain_ok=is_strain_ok,
+            sile=new_sile,
+            le=float(effs["le"] or 0.0),
+            n_heavy=n_heavy,
+            has_unphysical_seed=has_unphysical_seed,
         )
 
         return {
@@ -2652,12 +4109,13 @@ class ScreeningRunner:
                 batch_tuples = [(row["ligand"].id, Path(row["ligand"].pdbqt_path)) for row in chunk]
                 params = DockParams(exhaustiveness=8, num_modes=9, scoring="vina", seed=seed)
                 try:
-                    batch_res = self.engine.dock_batch(
-                        self.receptor_pdbqt, batch_tuples, box, params, batch_dir
+                    # P0b-6: same routing as tier 1, per seed.
+                    batch_res = self._dock_batch_routed(
+                        [row["ligand"] for row in chunk], batch_dir, box, params
                     )
                 except Exception as exc:  # 降级兜底 - isolate batch failure per seed
                     log.warning("Tier 2 dock_batch (seed=%s) failed: %s", seed, exc)
-                    batch_res = {}
+                    batch_res = self._salvage_batch_results(batch_tuples, batch_dir, box, params)
                 for row in chunk:
                     lig = row["ligand"]
                     bucket = accumulated[lig.id]
@@ -2718,9 +4176,31 @@ class ScreeningRunner:
             if lig.id in completed:
                 c_data = completed[lig.id].get("candidate", {})
                 try:
-                    candidates.append(ScreeningCandidateRow(**c_data))
+                    recovered = ScreeningCandidateRow(**c_data)
                 except Exception:
                     pending_items.append(r)
+                    continue
+                # P0a-3: a candidate restored from an older checkpoint with a
+                # positive affinity is a failed dock; it must not re-enter the
+                # final table just because the checkpoint says tier 3.
+                if self._reject_unphysical_affinity(lig.id, recovered.affinity_mean):
+                    continue
+                # P0a-4: re-run the pose gate on resume.  A checkpoint written by an
+                # older run (or under --posecheck-gate warn) must not let a broken
+                # pose bypass the gate just because it is already "a candidate".
+                blocking_alert = self._gate_resumed_candidate(lig, recovered)
+                if blocking_alert is not None:
+                    self._record_posecheck_gated(
+                        lig.id,
+                        blocking_alert,
+                        tier=3,
+                        detail={
+                            "resumed": True,
+                            "affinity_mean": round(float(recovered.affinity_mean), 3),
+                        },
+                    )
+                    continue
+                candidates.append(recovered)
             else:
                 pending_items.append(r)
 
@@ -2807,17 +4287,30 @@ class ScreeningRunner:
             #    A failed rescore is a scientific degradation, never a silent skip:
             #    gnina_cnn_rescore() hands back a marker that lands in the candidate
             #    Alerts column (GN-08/GN-03).
+            #
+            #    P0b-6: GNINA cannot read a `G0`/`CG0` PDBQT, so a Meeko-rebuilt
+            #    pose is handed over as the closed-ring SDF (the staging rule keeps
+            #    the `.sdf` extension).  GNINA's *output* pose is deliberately NOT
+            #    adopted: it re-orders atoms and can drop a ring bond, so the
+            #    delivered pose stays the docked one that the P0a-4 gate measured.
+            #    Adopting it would require the template coordinate mapping first.
             cnn_score: float | None = None
             cnn_affinity: float | None = None
             gnina_degraded: str | None = None
-            if gnina_eng is not None:
+            gnina_ligand = top_pose_file
+            if lig.id in self._meeko_reconstructed_ids and pose_mol is not None:
+                gnina_ligand = write_closed_ring_sdf(pose_mol, run_dir / f"pose_{lig.id}_gnina.sdf")
+            if gnina_eng is not None and pose_mol is not None:
+                # An unmeasurable pose is not worth a GPU rescore: the gate rejects
+                # it either way, and GNINA must never be handed a G0 PDBQT.
                 cnn_score, cnn_affinity, gnina_degraded = gnina_cnn_rescore(
                     gnina_eng,
                     self.receptor_pdbqt,
                     lig.id,
-                    top_pose_file,
+                    gnina_ligand,
                     self.config.box,
                     run_dir,
+                    reference_smiles=getattr(lig, "smiles", None),
                 )
 
             # E. Assemble Candidate Row
@@ -2843,6 +4336,21 @@ class ScreeningRunner:
             # F. Real PoseBusters / builtin geometry QC (P1-5)
             posebusters_ok, qc_alerts = self._pose_geometry_qc(lig.id, pose_mol, run_dir)
             alerts.extend(qc_alerts)
+            # P0a-4 bond-length gate: a broken pose is eliminated here, before
+            # ECR/clustering and before the final table (posecheck_gate="warn"
+            # keeps the previous alert-only behaviour).
+            blocking_alert = self._posecheck_gate_blocks(qc_alerts)
+            if blocking_alert is not None:
+                self._record_posecheck_gated(
+                    lig.id,
+                    blocking_alert,
+                    tier=3,
+                    detail={
+                        "affinity_mean": round(float(r["affinity_mean"]), 3),
+                        "strain_energy": round(strain_e, 3),
+                    },
+                )
+                continue
 
             cand = ScreeningCandidateRow(
                 rank=0,
@@ -2881,7 +4389,11 @@ class ScreeningRunner:
                 3, "Tier 3: XP Rescoring & Rigor", len(candidates), total, lig.id, t_start
             )
 
-        self._record_tier_truncation(3, pending_ids, {c.ligand_id for c in candidates})
+        # A gated ligand *was* evaluated (and eliminated) in tier 3, so it must not
+        # be reported as truncated/abandoned when a cancel hits the same run.
+        self._record_tier_truncation(
+            3, pending_ids, {c.ligand_id for c in candidates} | set(self._posecheck_gated_ids)
+        )
 
         if not candidates:
             return []
@@ -2936,8 +4448,11 @@ class ScreeningRunner:
                 log=f"Ligand file not found: {lig_path}",
                 run_dir=str(work_dir),
             )
+        self._ensure_macrocycle_state()
+        engine = self._engine_for_ligand(lig)
+        self._routed_engine[lig.id] = engine.manifest.name
         try:
-            return self.engine.dock(
+            return engine.dock(
                 self.receptor_pdbqt,
                 lig_path,
                 box,
@@ -2946,7 +4461,7 @@ class ScreeningRunner:
             )
         except Exception as exc:
             return DockResult(
-                engine=self.engine.manifest.name,
+                engine=engine.manifest.name,
                 engine_version="unknown",
                 params=params,
                 box=box,
@@ -3001,6 +4516,30 @@ class ScreeningRunner:
         counted = self._count_heavy_atoms_in_pdbqt(lig.pdbqt_path)
         return counted if counted > 0 else 1
 
+    def _conf_text(self, *, box: Box, seed_val: int, workers_val: int) -> str:
+        """``conf.txt`` content (P0b-6 adds the run-level routing audit line).
+
+        ``macrocycle_mode`` is written here so a delivered run states which
+        routing policy produced it.  ``/verify``'s parser is lenient - it
+        collects every ``key = value`` pair and reads only known keys with
+        defaults - so the extra line stays backward compatible.
+        """
+        return (
+            f"center_x = {box.center[0]:.3f}\n"
+            f"center_y = {box.center[1]:.3f}\n"
+            f"center_z = {box.center[2]:.3f}\n"
+            f"size_x = {box.size[0]:.3f}\n"
+            f"size_y = {box.size[1]:.3f}\n"
+            f"size_z = {box.size[2]:.3f}\n"
+            f"seed = {seed_val}\n"
+            f"exhaustiveness = 8\n"
+            f"num_modes = 9\n"
+            f"energy_range = 3.0\n"
+            f"cpu = {workers_val}\n"
+            f"scoring = vina\n"
+            f"macrocycle_mode = {self._macrocycle_mode()}\n"
+        )
+
     def _finalize_report(
         self,
         n_raw: int,
@@ -3045,6 +4584,13 @@ class ScreeningRunner:
         )
         self._aborted_ids.update(abandoned_ids)
         n_abandoned = len(abandoned_ids)
+        # P0a-4: candidates the bond-length gate removed from the final table.  They
+        # are a funnel elimination (QC rejection, not a docking failure) and are
+        # therefore *inside* n_funnel_filtered in both modes, so the mass balance
+        # still closes; n_posecheck_gated is only the audit sub-count.
+        n_posecheck_gated = len(self._posecheck_gated_ids)
+        # P0a-5: Stage-2 watchdog kills are a preparation loss bucket of their own.
+        n_prep_timeout = int(getattr(self.prepared_lib, "n_prep_timeout", 0) or 0)
         tiered = bool(self.config.enable_tiered_funnel)
         if tiered:
             # Each tier's loss = (entered - left) - truncation - *failures that
@@ -3066,7 +4612,7 @@ class ScreeningRunner:
                 - len(self._tier_truncated.get(2, ()))
                 - self._tier_failed.get(2, 0),
             )
-            n_funnel_filtered = n_tier1_filtered + n_tier2_filtered
+            n_funnel_filtered = n_tier1_filtered + n_tier2_filtered + n_posecheck_gated
             # Guard the disjointness invariant explicitly: filtered + failed +
             # aborted + success must never exceed the pool.  A violation means a
             # molecule sits in two buckets, which is exactly the bug class this
@@ -3086,8 +4632,10 @@ class ScreeningRunner:
                 )
         else:
             # Single-tier mode performs no ratio cut-off: nothing may be reported as
-            # funnel-filtered (keeps dock_failed=1 / docked_success=9 semantics).
-            n_funnel_filtered = 0
+            # funnel-filtered (keeps dock_failed=1 / docked_success=9 semantics) -
+            # except the P0a-4 bond-length gate, which is a QC rejection and would
+            # otherwise leave the mass balance one molecule short.
+            n_funnel_filtered = n_posecheck_gated
             n_tier1_filtered = 0
             n_tier2_filtered = 0
 
@@ -3115,6 +4663,8 @@ class ScreeningRunner:
             n_dock_failed=n_dock_failed,
             n_docked_success=n_docked_success,
             n_aborted=n_abandoned,
+            n_prep_timeout=n_prep_timeout,
+            n_posecheck_gated=n_posecheck_gated,
             funnel_csv_path=str(funnel_csv),
             checkpoint_path=str(self.checkpoint.path),
             results_csv_path=str(results_csv),
@@ -3144,24 +4694,11 @@ class ScreeningRunner:
         conf_path = self.out_dir / "conf.txt"
         box = self.config.box or Box(center=(0.0, 0.0, 0.0), size=(20.0, 20.0, 20.0))
         seed_val = self.config.tier2_seeds[0] if (self.config and self.config.tier2_seeds) else 42
-        workers_val = (
-            getattr(self, "workers", None) or self.config.cpu or max(1, os.cpu_count() or 4)
+        workers_val = getattr(self, "_effective_dock_cpu", None) or self.cpu_per_job or 2
+        conf_path.write_text(
+            self._conf_text(box=box, seed_val=seed_val, workers_val=workers_val),
+            encoding="utf-8",
         )
-        conf_content = (
-            f"center_x = {box.center[0]:.3f}\n"
-            f"center_y = {box.center[1]:.3f}\n"
-            f"center_z = {box.center[2]:.3f}\n"
-            f"size_x = {box.size[0]:.3f}\n"
-            f"size_y = {box.size[1]:.3f}\n"
-            f"size_z = {box.size[2]:.3f}\n"
-            f"seed = {seed_val}\n"
-            f"exhaustiveness = 8\n"
-            f"num_modes = 9\n"
-            f"energy_range = 3.0\n"
-            f"cpu = {workers_val}\n"
-            f"scoring = vina\n"
-        )
-        conf_path.write_text(conf_content, encoding="utf-8")
 
         # 3. Copy receptor.pdbqt into out_dir for /verify T1, D1
         rec_dest = self.out_dir / "receptor.pdbqt"
@@ -3248,6 +4785,101 @@ class ScreeningRunner:
                     log.warning("Could not write a conformer for %s (no usable pose)", cid)
             except Exception as exc:  # 降级兜底 - delivery is best effort
                 log.warning("Failed to export pose SDF for %s: %s", cid, exc)
+
+        # 5. Full-library score table (P0a-2): every docked ligand, one row each,
+        #    read back from the checkpoint so the file reflects what was actually
+        #    scored in this run (not only the funnel survivors above).  The
+        #    checkpoint is re-read rather than passed in because the run() call
+        #    may have recorded tiers after the resume snapshot was taken.
+        #    ``report_all=False`` means "do not produce the artefact": the export is
+        #    skipped entirely here (the stale-file cleanup already happened at the
+        #    start of run()), never written and then deleted.
+        checkpoint_state = self.checkpoint.load_completed()
+        full_csv = self.out_dir / "full_library_scores.csv"
+        report_all = bool(getattr(self.config, "report_all", True))
+        export_status: dict[str, Any] = {"report_all": report_all}
+        full_error: str | None = None
+        if report_all:
+            try:
+                _, n_full_rows = export_full_library_csv(
+                    checkpoint_state,
+                    self.ligand_dict,
+                    full_csv,
+                    dock_failed_ids=self._dock_failed_ids,
+                )
+                export_status["full_library_scores"] = {
+                    "ok": True,
+                    "path": full_csv.name,
+                    "rows": n_full_rows,
+                    "error": None,
+                }
+            except Exception as exc:
+                # NOT a soft failure: swallowing this used to return a "successful"
+                # report while silently dropping the full-library table (98.5% of the
+                # MKK4 scores).  Surface it in the report *and* on disk so the CLI can
+                # exit non-zero and /verify can fail the package.
+                full_error = f"{type(exc).__name__}: {exc}"
+                export_status["full_library_scores"] = {
+                    "ok": False,
+                    "path": full_csv.name,
+                    "rows": 0,
+                    "error": full_error,
+                }
+                log.error("Could not write %s: %s", full_csv, exc)
+        else:
+            log.info("--no-report-all: skipping full_library_scores.csv export")
+            export_status["full_library_scores"] = {
+                "ok": True,
+                "skipped": True,
+                "path": full_csv.name,
+                "rows": 0,
+                "error": None,
+            }
+
+        # 5b. Chemotype-stratified retention (P0a-3): where does each chemotype
+        #     disappear?  Written on every run so a zero-retention class (the MKK4
+        #     "glycosides 0/100 in the Top 100" failure) is visible, not inferred.
+        chemotype_csv = self.out_dir / "funnel_by_chemotype.csv"
+        chem_error: str | None = None
+        try:
+            _, n_chem_rows = export_funnel_by_chemotype_csv(
+                checkpoint_state,
+                self.ligand_dict,
+                chemotype_csv,
+                delivered_ids={c.ligand_id for c in candidates},
+                dock_failed_ids=self._dock_failed_ids,
+                eliminated_by=getattr(self, "_eliminated_by", {}),
+            )
+            export_status["funnel_by_chemotype"] = {
+                "ok": True,
+                "path": chemotype_csv.name,
+                "rows": n_chem_rows,
+                "error": None,
+            }
+        except Exception as exc:
+            # Advisory artefact: record it loudly, but the hard failure above is the
+            # full-library table (the plan's P0a-2 requirement).
+            chem_error = f"{type(exc).__name__}: {exc}"
+            export_status["funnel_by_chemotype"] = {
+                "ok": False,
+                "path": chemotype_csv.name,
+                "rows": 0,
+                "error": chem_error,
+            }
+            log.error("Could not write %s: %s", chemotype_csv, exc)
+
+        report.full_library_export_error = full_error
+        report.chemotype_export_error = chem_error
+        # Machine-readable sidecar: the report object dies with the process, so the
+        # export verdict must survive for /verify and for a human re-checking a
+        # delivery directory later.
+        try:
+            (self.out_dir / "export_status.json").write_text(
+                json.dumps(export_status, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except Exception as exc:  # 降级兜底 - the report fields still carry the verdict
+            log.error("Could not write export_status.json: %s", exc)
 
         log.info(
             "Screening report finalized: %d final candidates. Conserved: %s. Output: %s",

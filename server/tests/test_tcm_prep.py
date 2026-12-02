@@ -417,8 +417,15 @@ def test_prepare_library_tcm_mode_dual_track_and_dedup(settings) -> None:
     assert any("aglycone" in lid for lid in lib.ligand_ids)
     assert any("glycoside" in lid for lid in lib.ligand_ids)
 
-    # InChIKey herb deduplication tracked
-    ibu_inchikey = Chem.MolToInchiKey(Chem.MolFromSmiles(IBUPROFEN_SMILES))
+    # InChIKey herb deduplication tracked.
+    # P0b-7: the pipeline now applies the pH 7.4 protonation model by default, so
+    # ibuprofen reaches dedup as its carboxylate (InChIKey suffix ``-M``, not the
+    # neutral ``-N``).  Compute the expected key through the same documented
+    # pipeline rather than from the bare neutral SMILES.
+    ibu_expected = tcm.standardize_tautomer_and_charge(
+        Chem.MolFromSmiles(IBUPROFEN_SMILES), physiological_ph=7.4
+    )
+    ibu_inchikey = Chem.MolToInchiKey(ibu_expected)
     assert ibu_inchikey in lib.source_herbs
     assert "ibuprofen_herb1" in lib.source_herbs[ibu_inchikey]
     assert "ibuprofen_herb2" in lib.source_herbs[ibu_inchikey]

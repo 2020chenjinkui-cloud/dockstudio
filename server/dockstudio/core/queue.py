@@ -252,10 +252,18 @@ class JobRunner:
         self._set_progress(job, "exporting", 88.0, "导出姿态")
         self.store.save_job(job)
         pose_paths = await loop.run_in_executor(
-            None, lambda: export_poses(run_dir / "out.pdbqt", run_dir)
+            None,
+            lambda: export_poses(
+                run_dir / "out.pdbqt",
+                run_dir,
+                reference_smiles=getattr(ligand, "smiles", None),
+                reference_pose_path=getattr(ligand, "pdbqt_path", None),
+            ),
         )
         for pose, pose_path in zip(result.poses, pose_paths, strict=False):
-            pose.file = str(pose_path)
+            # ``None`` marks a pose skipped by the export gate (warn mode).
+            if pose_path is not None:
+                pose.file = str(pose_path)
 
         if job.id in self._cancel_requested:
             self._mark_canceled(job)

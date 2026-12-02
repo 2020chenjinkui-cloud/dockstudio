@@ -725,7 +725,11 @@ def test_checkpoint_corrupt_tail_line_resilience(tmp_path: Path) -> None:
 
     engine = MockFunnelEngine()
     runner = ScreeningRunner(
-        config=ScreeningConfig(enable_tiered_funnel=False),
+        # This test covers checkpoint resilience, not pose geometry: the seeded
+        # checkpoint row carries no pose file, so the P0a-4 gate would (correctly)
+        # fail closed on it.  Declare the relaxed gate explicitly instead of
+        # changing the product default (t17).
+        config=ScreeningConfig(enable_tiered_funnel=False, posecheck_gate="warn"),
         out_dir=out_dir,
         receptor_pdbqt=rec_path,
         prepared_library=prep_lib,
@@ -966,7 +970,9 @@ def test_worker_concurrency_execution_speedup(tmp_path: Path) -> None:
     prep_lib, ligands = _build_test_library(tmp_path, n_ligands=4)
     rec_path = create_fake_ligand_pdbqt(tmp_path / "rec.pdbqt")
 
-    config = ScreeningConfig(cpu=8, enable_tiered_funnel=False)
+    # Concurrency only: the mock engine reports poses without writing pose files, so
+    # the P0a-4 gate is explicitly relaxed rather than the product default (t17).
+    config = ScreeningConfig(cpu=8, enable_tiered_funnel=False, posecheck_gate="warn")
     runner = ScreeningRunner(
         config=config,
         out_dir=tmp_path / "speedup_test",
@@ -1001,7 +1007,9 @@ def test_worker_pool_exception_isolation(tmp_path: Path) -> None:
     prep_lib, ligands = _build_test_library(tmp_path, n_ligands=4)
     rec_path = create_fake_ligand_pdbqt(tmp_path / "rec.pdbqt")
 
-    config = ScreeningConfig(cpu=4, enable_tiered_funnel=False)
+    # Exception isolation only: no pose files are written by the mock engine, so the
+    # P0a-4 gate is explicitly relaxed rather than the product default (t17).
+    config = ScreeningConfig(cpu=4, enable_tiered_funnel=False, posecheck_gate="warn")
     runner = ScreeningRunner(
         config=config,
         out_dir=tmp_path / "flaky_test",

@@ -14,6 +14,7 @@ from typing import Any
 from ..config import bundled_engine_binary
 from ..logging import get_logger
 from ..models import Box, DockingError, DockParams, DockResult, EngineUnavailableError
+from ..prep.macrocycle import pdbqt_glue_atom_types
 from .base import EngineManifest, validate_receptor_file
 from .vina import VinaEngine, _key_lines, annotate_error, parse_vina_out
 
@@ -199,6 +200,42 @@ class UniDockEngine(VinaEngine):
         if params.seed is not None:
             cmd += ["--seed", str(params.seed)]
         return cmd
+
+    def dock(
+        self,
+        receptor_pdbqt: Path,
+        ligand_pdbqt: Path,
+        box: Box,
+        params: DockParams,
+        work_dir: Path,
+        flex_pdbqt: Path | None = None,
+    ) -> DockResult:
+        """P0b-6: refuse ``G0``/``CG0`` ligands on the *single-ligand* path.
+
+        Uni-Dock v1.2.0 writes a 0-byte output and still exits 0 for a ligand that
+        carries Meeko's ``G0``/``CG0`` pseudo atom, so the failure would be silent.
+
+        Scope of this change, stated precisely: it adds this guard and nothing else.
+        The docking itself is the inherited single-ligand flow (``super().dock()``).
+        The *batch* path (``dock_batch``) is **not** covered here -- its own G0/CG0
+        rejection ships with the separate batch-dispatch work and is deliberately
+        absent from this P0 change set, so in a tree with only this patch
+        ``dock_batch`` keeps whatever behaviour ``HEAD`` had. Do not read this
+        docstring as a claim that every Uni-Dock entry point already refuses
+        ``G0``/``CG0``.
+        """
+        try:
+            text = Path(ligand_pdbqt).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        glue = pdbqt_glue_atom_types(text)
+        if glue:
+            raise DockingError(
+                f"Uni-Dock 无法对接含 G0/CG0 伪原子的配体（{'/'.join(glue)}）；"
+                "该配体只能走 Vina（--macrocycle-mode flexible/auto-split 会路由），"
+                "或用 --macrocycle-mode rigid 重新准备"
+            )
+        return super().dock(receptor_pdbqt, ligand_pdbqt, box, params, work_dir, flex_pdbqt)
 
     def dock_batch(
         self,

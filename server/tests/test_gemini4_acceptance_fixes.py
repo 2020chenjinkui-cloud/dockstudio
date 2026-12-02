@@ -1457,6 +1457,12 @@ def test_delivery_poses_preserve_real_docked_3d_coordinates_and_verify_t1_t5(
 
 #: ``run_screen_headless`` 必须收到的全部关键字参数（screen_cli 的 17 个转发参数；
 #: 第 18 个 ``--non-interactive`` 是 click 侧开关，由 6D 的行为断言覆盖）。
+#: P0a-2 新增 4 个漏斗/导出开关（``--no-tiered-funnel`` / ``--tier1-max`` /
+#: ``--tier2-max`` / ``--report-all``）同样必须无损转发到无头路径。
+#: P0a-4/5 新增 6 个门禁/预处理开关（``--posecheck-gate`` / ``--prep-workers`` /
+#: ``--prep-timeout`` / ``--min-heavy`` / ``--max-heavy`` / ``--dedup``）同理。
+#: P0b-6/7 新增 3 个开关（``--macrocycle-mode`` / ``--physiological-ph`` /
+#: ``--no-ph-correction``）也必须无损转发。
 EXPECTED_HEADLESS_KWARGS = {
     "receptor_path",
     "library_path",
@@ -1475,6 +1481,19 @@ EXPECTED_HEADLESS_KWARGS = {
     "out_dir",
     "enable_gnina_rescore",
     "demo",
+    "no_tiered_funnel",
+    "tier1_max",
+    "tier2_max",
+    "report_all",
+    "posecheck_gate",
+    "prep_workers",
+    "prep_timeout",
+    "min_heavy",
+    "max_heavy",
+    "dedup",
+    "macrocycle_mode",
+    "physiological_ph",
+    "no_ph_correction",
 }
 
 
@@ -1597,6 +1616,68 @@ def test_cli_entrypoint_and_agent_repl_screen_all_flags(
     assert recorded["out_dir"] == out_dir
     assert recorded["enable_gnina_rescore"] is False
     assert recorded["demo"] is False
+    # P0a-2: 未显式给出时使用默认值（漏斗开启 / 1000 / 100 / 全库表导出）
+    assert recorded["no_tiered_funnel"] is False
+    assert recorded["tier1_max"] == 1000
+    assert recorded["tier2_max"] == 100
+    assert recorded["report_all"] is True
+    # P0a-4/5: 未显式给出时使用文档化默认值
+    assert recorded["posecheck_gate"] == "error"
+    assert recorded["prep_workers"] is None  # None -> 环境变量 / min(cpu, 32)
+    assert recorded["prep_timeout"] is None  # None -> 环境变量 / 60 s
+    assert recorded["min_heavy"] == 3
+    assert recorded["max_heavy"] == 120
+    assert recorded["dedup"] == "inchikey"
+    # P0b-6/7: 未显式给出时使用文档化默认值（auto-split / pH 7.4 / 不关闭）
+    assert recorded["macrocycle_mode"] == "auto-split"
+    assert recorded["physiological_ph"] == pytest.approx(7.4)
+    assert recorded["no_ph_correction"] is False
+
+    # P0a-2: 显式开关同样无损转发
+    recorded.clear()
+    rc_p0a = dockstudio_cli.main(
+        [
+            "screen",
+            "--receptor",
+            str(receptor),
+            "--library",
+            str(library),
+            "--no-tiered-funnel",
+            "--tier1-max",
+            "7",
+            "--tier2-max",
+            "3",
+            "--no-report-all",
+            "--non-interactive",
+        ]
+    )
+    assert rc_p0a == 0
+    assert recorded["no_tiered_funnel"] is True
+    assert recorded["tier1_max"] == 7
+    assert recorded["tier2_max"] == 3
+    assert recorded["report_all"] is False
+
+    # P0b-6/7: 大环三态与生理 pH 同样无损转发
+    recorded.clear()
+    rc_p0b = dockstudio_cli.main(
+        [
+            "screen",
+            "--receptor",
+            str(receptor),
+            "--library",
+            str(library),
+            "--macrocycle-mode",
+            "rigid",
+            "--physiological-ph",
+            "6.5",
+            "--no-ph-correction",
+            "--non-interactive",
+        ]
+    )
+    assert rc_p0b == 0
+    assert recorded["macrocycle_mode"] == "rigid"
+    assert recorded["physiological_ph"] == pytest.approx(6.5)
+    assert recorded["no_ph_correction"] is True
 
     # 反向：--no-tcm-mode / --no-resume 同一入口也生效（布尔开关双向转发）
     recorded.clear()
@@ -1656,4 +1737,23 @@ def test_cli_entrypoint_and_agent_repl_screen_all_flags(
         assert rc_wizard == 0, f"{line} 必须返回 0"
         assert not recorded, f"{line} 不该调用 run_screen_headless"
         assert len(interactive_calls) == 1, f"{line} 必须走 run_screen_interactive"
+        # REPL 路径直接调用 run_screen_interactive（不经 screen_cli），仍只带 demo 旗标；
+        # P0a-2/P0b-6/7 的开关在该路径走 run_screen_interactive 的 **overrides 默认值。
         assert interactive_calls[0]["kwargs"] == {"demo": expected_demo}, interactive_calls[0]
+
+    # --- 6F. 裸 `dockstudio screen` 也经 screen_cli 进入交互向导，带全套默认 kwargs ---
+    # cli/__init__.py 的裸 screen 分支现在委托 run_screen_cli([])，与带参数入口共用
+    # screen_cli 的默认值（P0b-6/7 开关因此不会在裸入口丢失）。REPL 裸 /screen 仍走
+    # agent.py 的直接调用（6E 断言其 kwargs 只有 demo）。
+    recorded.clear()
+    interactive_calls.clear()
+    rc_wizard_cli = dockstudio_cli.main(["screen"])
+    assert rc_wizard_cli == 0
+    assert not recorded, "裸 screen 必须走交互向导，而不是无头路径"
+    assert len(interactive_calls) == 1
+    wizard_kwargs = interactive_calls[0]["kwargs"]
+    assert wizard_kwargs["macrocycle_mode"] == "auto-split"  # P0b-6 default
+    assert wizard_kwargs["physiological_ph"] == pytest.approx(7.4)  # P0b-7 default
+    assert wizard_kwargs["no_ph_correction"] is False
+    assert wizard_kwargs["posecheck_gate"] == "error"  # P0a-4 default still forwarded
+    assert wizard_kwargs["dedup"] == "inchikey"  # P0a-5 default still forwarded

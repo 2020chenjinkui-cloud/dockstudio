@@ -381,9 +381,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             flex_path,
         )
         result.run_dir = str(run_dir)
-        pose_paths = export_poses(run_dir / "out.pdbqt", run_dir)
+        pose_paths = export_poses(
+            run_dir / "out.pdbqt",
+            run_dir,
+            reference_smiles=getattr(ligand, "smiles", None),
+            reference_pose_path=getattr(ligand, "pdbqt_path", None),
+        )
         for pose, pose_path in zip(result.poses, pose_paths, strict=False):
-            pose.file = str(pose_path)
+            # ``None`` marks a pose skipped by the export gate (warn mode); keep
+            # the slot so later poses are not shifted onto the wrong Pose.
+            if pose_path is not None:
+                pose.file = str(pose_path)
         log.info(
             "dock run %s: %d poses, top=%.2f",
             run_dir.name,

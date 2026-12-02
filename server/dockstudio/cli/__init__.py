@@ -72,7 +72,12 @@ def _cmd_demo() -> int:
         DockParams(exhaustiveness=4, num_modes=5, seed=42),
         run_dir,
     )
-    export_poses(run_dir / "out.pdbqt", run_dir)
+    export_poses(
+        run_dir / "out.pdbqt",
+        run_dir,
+        reference_smiles=getattr(ligand, "smiles", None),
+        reference_pose_path=getattr(ligand, "pdbqt_path", None),
+    )
     print(f"dock finished: {len(result.poses)} poses in {run_dir}")
     for pose in result.poses:
         print(f"  pose {pose.index}: affinity = {pose.affinity:.2f} kcal/mol")
@@ -150,6 +155,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "target", nargs="?", choices=["receptor", "ligand"], help="准备目标 (receptor 或 ligand)"
     )
     prep_p.add_argument("-i", "--input", help="输入文件路径 (PDB 或 SDF/SMILES)")
+    # P0a-1 receptor correctness gates (--strict-receptor default on, --his-states, --box-*, --allow-bad-res)
+    from .commands.prep import add_receptor_prep_args
+
+    add_receptor_prep_args(prep_p)
 
     # 5. dock
     dock_p = sub.add_parser("dock", help="启动单分子高精度对接五步向导")
@@ -237,12 +246,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_demo()
 
     if args.command == "prep":
-        from .commands.prep import run_prep_ligand_interactive, run_prep_receptor_interactive
+        from .commands.prep import (
+            receptor_kwargs_from_args,
+            run_prep_ligand_interactive,
+            run_prep_receptor_interactive,
+        )
 
         target = (args.target or "").lower()
         if target == "receptor":
+            from ..models import PreparationError
+
             in_p = Path(args.input) if args.input else None
-            run_prep_receptor_interactive(in_p)
+            try:
+                kwargs = receptor_kwargs_from_args(args)
+            except ValueError as exc:
+                print(f"参数错误: {exc}", file=sys.stderr)
+                return 2
+            try:
+                run_prep_receptor_interactive(in_p, **kwargs)
+            except PreparationError as exc:
+                # A gate hit (HD=0, strict-mode meeko failure, in-box incomplete side chain,
+                # unknown --chain) must exit non-zero with the reason, not a traceback.
+                print(f"受体准备失败: {exc}", file=sys.stderr)
+                return 1
             return 0
         if target == "ligand":
             run_prep_ligand_interactive()
@@ -269,10 +295,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "screen":
         # Only reached for bare `dockstudio screen` / `dockstudio screen --demo|-d`:
-        # every richer argument vector was already delegated to click's `screen_cli` above.
-        from .commands.screen import run_screen_interactive
-
-        return run_screen_interactive(demo=args.demo)
+        # every richer argument vector was already delegated to click's `screen_cli`
+        # above.  Delegate the bare vector too (P0b-6/7), so the wizard entry point
+        # and the argument-bearing one share exactly one set of defaults instead of
+        # argparse dropping every flag it does not know.  The REPL's own `/screen`
+        # path (cli/agent.py) intentionally keeps calling run_screen_interactive
+        # directly with just the demo flag.
+        return run_screen_cli(args_list[1:], prog_name="dockstudio screen")
 
     if args.command == "verify":
         from .commands.verify import run_verify

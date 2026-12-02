@@ -419,6 +419,11 @@ class TestFormulaInjectionDefenseAdversarial:
             "--box-center", "10.0,10.0,10.0",
             "--tier1-ratio", "1.0",
             "--tier2-ratio", "1.0",
+            # This test is about CSV formula-injection escaping, not protonation
+            # state.  P0b-7 made pH 7.4 the product default, which deprotonates
+            # aspirin and changes the delivered SMILES; the neutral-SMILES lookup
+            # below must therefore run with pH correction explicitly off.
+            "--no-ph-correction",
             "--out", str(out_dir),
         ]
         res = runner.invoke(screen_cli, args)

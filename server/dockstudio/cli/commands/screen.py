@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -46,13 +47,14 @@ from ...config import get_settings
 from ...core.orchestrator import PrepareRegistry
 from ...core.screen_runner import ScreeningProgressEvent, ScreeningRunner
 from ...engines import available_engines, get_engine
+from ...logging import get_logger
 from ...models import (
     Box,
     DockParams,
     ScreeningCandidateRow,
     ScreeningConfig,
 )
-from ...prep.library import prepare_library
+from ...prep.library import DEFAULT_PHYSIOLOGICAL_PH, prepare_library
 from ...prep.receptor import prepare_receptor
 from ..ui import confirm as _ui_confirm
 from ..ui import (
@@ -70,6 +72,8 @@ O=C(/C=C/c1ccc(O)c(OC)c1)CC(=O)/C=C/c1ccc(O)c(OC)c1 Curcumin
 CC(C)Cc1ccc(cc1)C(C)C(=O)O Ibuprofen
 CC(=O)Oc1ccccc1C(=O)O Aspirin
 """
+
+log = get_logger("cli.screen")
 
 
 # ---------------------------------------------------------------------------
@@ -561,6 +565,13 @@ def _resolve_receptor_files(
 
 def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
     """Runs the 5-step interactive HTVS wizard with Claude Code style panels."""
+    # P0b-6/7: validate before any prompt/setup so a bad programmatic override
+    # (REPL, API, tests) fails closed instead of falling back silently.
+    macrocycle_mode = resolve_macrocycle_mode(overrides.get("macrocycle_mode"))
+    physiological_ph = resolve_physiological_ph(
+        overrides.get("physiological_ph", DEFAULT_PHYSIOLOGICAL_PH),
+        bool(overrides.get("no_ph_correction", False)),
+    )
     settings = get_settings()
     registry = PrepareRegistry(settings)
 
@@ -701,17 +712,32 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
         with console.status(
             "[bold #93A5FF]正在解析分子库、执行脱盐水解与 PDBQT 准备...[/bold #93A5FF]"
         ):
+            # P0a-5 knobs arrive through **overrides (CLI flags) or the
+            # DOCKSTUDIO_PREP_WORKERS / DOCKSTUDIO_PREP_TIMEOUT fallbacks.
+            prep_workers = resolve_prep_workers(overrides.get("prep_workers"))
+            prep_timeout = resolve_prep_timeout(overrides.get("prep_timeout"))
+            # P0b-6/7: the macrocycle mode travels on ScreeningConfig (and stays in
+            # this local for t7's prepare_library(macrocycle_mode=...) wiring); the
+            # physiological pH is applied to the real library preparation here.
             prepared_lib = prepare_library(
                 content=lib_bytes,
                 filename=lib_name,
                 registry=registry,
                 tcm_mode=tcm_mode,
+                min_heavy=int(overrides.get("min_heavy") or 3),
+                max_heavy=int(overrides.get("max_heavy") or 120),
+                dedup=str(overrides.get("dedup") or "inchikey").lower(),
+                prep_workers=prep_workers,
+                prep_timeout=prep_timeout,
+                physiological_ph=physiological_ph,
+                # P0b-6: the mode must reach ligand preparation, not only routing.
+                macrocycle_mode=macrocycle_mode,
             )
 
         n_ready = len(prepared_lib.ligand_ids)
         console.print(
             f"[bold #4EBA65]✓ 配体库就绪:[/bold #4EBA65] 原始分子 {prepared_lib.n_raw} -> 筛选就绪 {n_ready} (原形+苷元双轨) "
-            f"· 损耗(脱盐{prepared_lib.n_desalt_fail}, 去重{prepared_lib.n_dedup}, 异常{prepared_lib.n_prep_fail + prepared_lib.n_chiral_fail})"
+            f"· 损耗(脱盐{prepared_lib.n_desalt_fail}, 去重{prepared_lib.n_dedup}, 异常{prepared_lib.n_prep_fail + prepared_lib.n_chiral_fail}, 超时{prepared_lib.n_prep_timeout})"
         )
 
         # Step 3: Key Residue Pharmacophore Anchoring
@@ -886,8 +912,30 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 f"• 药效锚定: {', '.join(parsed_anchors) if parsed_anchors else '全口袋自由结合'}\n",
                 style="#CCCCCC",
             )
+            _no_funnel = bool(overrides.get("no_tiered_funnel", False))
+            _funnel_desc = (
+                "单层直通 (--no-tiered-funnel)"
+                if _no_funnel
+                else f"Tier1 留存 {int(tier1_ratio * 100)}% -> Tier2 留存 {int(tier2_ratio * 100)}%"
+            )
             preflight.append(
-                f"• 漏斗配置: Tier1 留存 {int(tier1_ratio * 100)}% -> Tier2 留存 {int(tier2_ratio * 100)}% (Seeds: {parsed_seeds}, 张力能 <= {strain_threshold} kcal/mol)\n",
+                f"• 漏斗配置: {_funnel_desc} (Seeds: {parsed_seeds}, 张力能 <= {strain_threshold} kcal/mol)\n",
+                style="#CCCCCC",
+            )
+            _t1_max = 2 if demo else int(overrides.get("tier1_max") or 1000)
+            _t2_max = 2 if demo else int(overrides.get("tier2_max") or 100)
+            _report_all_desc = (
+                "--report-all" if overrides.get("report_all", True) else "--no-report-all"
+            )
+            preflight.append(
+                f"• 漏斗上限: Tier1 max {_t1_max} · Tier2 max {_t2_max} · 全库打分表 {_report_all_desc}\n",
+                style="#CCCCCC",
+            )
+            _ph_desc = (
+                "关闭 (中性标准态)" if physiological_ph is None else f"{physiological_ph:.1f}"
+            )
+            preflight.append(
+                f"• 大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}\n",
                 style="#CCCCCC",
             )
             preflight.append(
@@ -908,18 +956,26 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             box=dock_box,
             tcm_mode=tcm_mode,
             tcm_deglycosylation=tcm_mode,
-            enable_tiered_funnel=True,
+            enable_tiered_funnel=not bool(overrides.get("no_tiered_funnel", False)),
             tier1_keep_ratio=tier1_ratio,
-            tier1_max_candidates=2 if demo else 1000,
+            tier1_max_candidates=2 if demo else int(overrides.get("tier1_max") or 1000),
             tier2_seeds=parsed_seeds,
             tier2_keep_ratio=tier2_ratio,
-            tier2_max_candidates=2 if demo else 100,
+            tier2_max_candidates=2 if demo else int(overrides.get("tier2_max") or 100),
             max_strain_kcal=strain_threshold,
             anchor_residues=parsed_anchors,
             enable_gnina_rescore=enable_gnina,
             engine=resolved_engine.manifest.name,
             cpu=total_cpus,
+            # P0b-6: constructor argument, so Pydantic's Literal validates it even
+            # without validate_assignment (programmatic callers included).
+            macrocycle_mode=macrocycle_mode,
         )
+        # P0a-4 bond-length gate (CLI flag through **overrides; default "error").
+        config.posecheck_gate = str(overrides.get("posecheck_gate") or "error").lower()
+        # P0a-2: the full-library export is a real switch on the runner (the flag
+        # controls whether the file is produced at all, not a post-hoc unlink).
+        config.report_all = bool(overrides.get("report_all", True))
 
         lib_ligands = {
             lid: registry.ligands[lid] for lid in prepared_lib.ligand_ids if lid in registry.ligands
@@ -950,11 +1006,32 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
         )
         console.print(leaderboard_panel)
 
+        # P0a-2: a requested-but-failed full-library export is a hard failure, not a
+        # log line - otherwise the command exits 0 while the delivery silently lost
+        # 98.5% of the scored molecules.
+        if report.full_library_export_error:
+            console.print(
+                f"[bold #FF6B80]错误: 全库打分表导出失败 (--report-all): "
+                f"{report.full_library_export_error}[/]"
+            )
+            console.print("[dim]交付包缺少 full_library_scores.csv；详见 export_status.json[/dim]")
+            return 1
+        if report.chemotype_export_error:
+            console.print(
+                f"[#FFC107]警告: 化学型留存率表导出失败: {report.chemotype_export_error}[/]"
+            )
+
         console.print(
             f"\n[bold #4EBA65]✓ 高通量筛选全部完成![/bold #4EBA65] 产出交付包目录: {out_dir}"
         )
+        _full_desc = (
+            "full_library_scores.csv (--report-all)"
+            if config.report_all
+            else "(已按 --no-report-all 跳过 full_library_scores.csv)"
+        )
         console.print(
-            "[dim]交付文件: funnel.csv · screening_results.csv · conf.txt · receptor.pdbqt · poses/[/dim]\n"
+            f"[dim]交付文件: funnel.csv · screening_results.csv · {_full_desc} · "
+            "funnel_by_chemotype.csv · conf.txt · receptor.pdbqt · poses/[/dim]\n"
         )
         return 0
 
@@ -966,6 +1043,95 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
 # ---------------------------------------------------------------------------
 # Headless / Non-Interactive Execution
 # ---------------------------------------------------------------------------
+
+
+#: Environment fallbacks for the Stage-2 watchdog (P0a-5) - the names the lab logs use.
+PREP_WORKERS_ENV = "DOCKSTUDIO_PREP_WORKERS"
+PREP_TIMEOUT_ENV = "DOCKSTUDIO_PREP_TIMEOUT"
+POSECHECK_GATE_CHOICES = ("error", "warn")
+DEDUP_CHOICES = ("inchikey", "none")
+#: Macrocycle handling (P0b-6).  Mirrors ``ScreeningConfig.macrocycle_mode``; the
+#: click ``Choice`` rejects an unknown value at parse time and the ``Literal`` on
+#: the config rejects one supplied programmatically.
+MACROCYCLE_MODE_CHOICES = ("rigid", "flexible", "auto-split")
+DEFAULT_MACROCYCLE_MODE = "auto-split"
+
+
+def default_prep_workers() -> int:
+    """``min(cpu_count, 32)`` - one forked Stage-2 slot per core, capped at 32."""
+    return max(1, min(os.cpu_count() or 4, 32))
+
+
+def resolve_prep_workers(value: int | None) -> int:
+    """Explicit value > ``DOCKSTUDIO_PREP_WORKERS`` > default; never below 1."""
+    if value is None:
+        raw = os.environ.get(PREP_WORKERS_ENV, "").strip()
+        if raw:
+            try:
+                value = int(float(raw))
+            except ValueError:
+                log.warning("%s=%r is not a number; using default", PREP_WORKERS_ENV, raw)
+        else:
+            value = None
+    if value is None:
+        value = default_prep_workers()
+    return max(1, int(value))
+
+
+def resolve_prep_timeout(value: float | None) -> float:
+    """Explicit value > ``DOCKSTUDIO_PREP_TIMEOUT`` > 60 s; never below 0."""
+    if value is None:
+        raw = os.environ.get(PREP_TIMEOUT_ENV, "").strip()
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                log.warning("%s=%r is not a number; using default", PREP_TIMEOUT_ENV, raw)
+    if value is None:
+        value = 60.0
+    return max(0.0, float(value))
+
+
+def resolve_physiological_ph(value: float | None, no_ph_correction: bool) -> float | None:
+    """Effective pH for :func:`prepare_library` (P0b-7), validated.
+
+    ``--no-ph-correction`` wins and returns ``None`` (= keep the neutral standard
+    state, the pre-P0b-7 behaviour).  Otherwise the requested pH is used; the CLI
+    default is ``DEFAULT_PHYSIOLOGICAL_PH`` (7.4).  ``None`` passed without the
+    flag also means "off" so a programmatic caller can disable it explicitly.
+
+    The value must be a **finite number in [0, 14]**: ``float('nan')``/``inf``
+    would silently propagate into the pKa model (every comparison with NaN is
+    False, so every group would be left untouched and the run would look fine),
+    and an out-of-range pH is meaningless.  Click's ``FloatRange`` guards the CLI
+    surface, this guards programmatic/REPL callers that bypass Click.
+    """
+    if no_ph_correction:
+        return None
+    if value is None:
+        return None
+    try:
+        ph = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"physiological_ph must be a finite number, got {value!r}") from exc
+    if not math.isfinite(ph) or not (0.0 <= ph <= 14.0):
+        raise ValueError(f"physiological_ph must be finite and within [0, 14], got {value!r}")
+    return ph
+
+
+def resolve_macrocycle_mode(value: str | None) -> str:
+    """Validate and normalise ``--macrocycle-mode`` (P0b-6).
+
+    Click's ``Choice`` guards the CLI surface, but ``run_screen_headless`` /
+    ``run_screen_interactive`` are also called programmatically (API, REPL, tests)
+    and must fail closed there too - an unknown mode must not reach
+    ``prepare_library`` as a silent fallback.  ``ScreeningConfig``'s ``Literal``
+    re-validates when the value is handed to the runner.
+    """
+    mode = str(value or DEFAULT_MACROCYCLE_MODE).lower()
+    if mode not in MACROCYCLE_MODE_CHOICES:
+        raise ValueError(f"macrocycle_mode must be one of {MACROCYCLE_MODE_CHOICES}, got {value!r}")
+    return mode
 
 
 def _resolve_engine(engine_name: str) -> Any:
@@ -1004,10 +1170,35 @@ def run_screen_headless(
     out_dir: Path | None,
     enable_gnina_rescore: bool,
     demo: bool,
+    no_tiered_funnel: bool = False,
+    tier1_max: int = 1000,
+    tier2_max: int = 100,
+    report_all: bool = True,
+    # P0a-4/5 library preparation knobs.  ``None`` = fall back to the
+    # DOCKSTUDIO_PREP_WORKERS / DOCKSTUDIO_PREP_TIMEOUT environment variables
+    # (the names the lab logs use), then to the documented defaults.
+    posecheck_gate: str = "error",
+    prep_workers: int | None = None,
+    prep_timeout: float | None = None,
+    min_heavy: int = 3,
+    max_heavy: int = 120,
+    dedup: str = "inchikey",
+    # P0b-6/7: macrocycle routing (carried on ScreeningConfig; t7 wires the
+    # prepare_library(macrocycle_mode=...) call) and physiological pH (applied to
+    # the real library preparation below).
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
+    physiological_ph: float | None = DEFAULT_PHYSIOLOGICAL_PH,
+    no_ph_correction: bool = False,
 ) -> int:
     """Executes high-throughput screening in non-interactive headless mode."""
+    # P0b-6/7: validate before touching the filesystem/engine so a programmatic
+    # caller (API, tests, REPL) gets a clear failure instead of a silent fallback.
+    macrocycle_mode = resolve_macrocycle_mode(macrocycle_mode)
+    physiological_ph = resolve_physiological_ph(physiological_ph, no_ph_correction)
     settings = get_settings()
     registry = PrepareRegistry(settings)
+    prep_workers = resolve_prep_workers(prep_workers)
+    prep_timeout = resolve_prep_timeout(prep_timeout)
 
     if demo:
         demo_rec, demo_lib = _resolve_demo_files()
@@ -1044,11 +1235,24 @@ def run_screen_headless(
         filename=library_path.name,
         registry=registry,
         tcm_mode=tcm_mode,
+        min_heavy=min_heavy,
+        max_heavy=max_heavy,
+        dedup=dedup,
+        prep_workers=prep_workers,
+        prep_timeout=prep_timeout,
+        physiological_ph=physiological_ph,
+        macrocycle_mode=macrocycle_mode,
     )
 
     n_ready = len(prepared_lib.ligand_ids)
     if n_ready == 0:
         console.print("[bold #FF6B80]错误: 化合物库中未提取到有效小分子结构[/]")
+        if prepared_lib.n_prep_timeout:
+            console.print(
+                f"[#FFC107]其中 {prepared_lib.n_prep_timeout} 个分子因 3D 构象生成超过 "
+                f"prep_timeout={prep_timeout:.1f}s 被 watchdog 终止 (prep_timeout)；"
+                f"可用 --prep-timeout 放宽。[/]"
+            )
         return 1
 
     parsed_seeds = [int(s.strip()) for s in seeds_str.split(",") if s.strip()] or [42, 1024, 2026]
@@ -1065,21 +1269,52 @@ def run_screen_headless(
         box=dock_box,
         tcm_mode=tcm_mode,
         tcm_deglycosylation=tcm_mode,
-        enable_tiered_funnel=True,
+        enable_tiered_funnel=not no_tiered_funnel,
         tier1_keep_ratio=tier1_ratio,
+        tier1_max_candidates=2 if demo else int(tier1_max),
         tier2_seeds=parsed_seeds,
         tier2_keep_ratio=tier2_ratio,
+        tier2_max_candidates=2 if demo else int(tier2_max),
         max_strain_kcal=strain_threshold,
         anchor_residues=parsed_anchors,
         enable_gnina_rescore=enable_gnina_rescore,
         engine=resolved_engine.manifest.name,
         cpu=total_cpu,
+        # P0b-6: constructor argument -> Literal validation on every entry path.
+        macrocycle_mode=macrocycle_mode,
     )
+    # P0a-4: set after the constructor block so the option stays an independent
+    # hunk (the funnel options above are owned by P0a-2).
+    config.posecheck_gate = posecheck_gate
+    # P0a-2: real export switch - the runner must not produce the full-library
+    # table at all when --no-report-all is given (no write-then-delete).
+    config.report_all = bool(report_all)
 
     console.print(
         f"[bold #D77757]启动 HTVS 三级漏斗筛选:[/] 受体={rec_id}, 库规模={n_ready} (中药双态={tcm_mode}), "
         f"引擎={resolved_engine.manifest.name}, 锚点={parsed_anchors or '无'}"
     )
+    console.print(
+        f"[dim]库清洗: heavy {min_heavy}-{max_heavy} · 去重={dedup} · Stage2 workers={prep_workers} "
+        f"timeout={prep_timeout:.1f}s (超时 {prepared_lib.n_prep_timeout}) · "
+        f"键长门禁={posecheck_gate}[/dim]"
+    )
+    _ph_desc = "关闭 (中性标准态)" if physiological_ph is None else f"{physiological_ph:.1f}"
+    console.print(f"[dim]大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}[/dim]")
+    if not no_tiered_funnel:
+        console.print(
+            f"[dim]漏斗上限: Tier1 max={2 if demo else int(tier1_max)} · Tier2 max={2 if demo else int(tier2_max)} · "
+            f"全库打分表={'--report-all' if report_all else '--no-report-all'}[/dim]"
+        )
+        for tier_name, ratio, max_c in (
+            ("tier1", tier1_ratio, 2 if demo else int(tier1_max)),
+            ("tier2", tier2_ratio, 2 if demo else int(tier2_max)),
+        ):
+            if ratio >= 1.0:
+                console.print(
+                    f"[#FFC107]提示: --{tier_name}-ratio 1.0 仍受 --{tier_name}-max {max_c} 限制；"
+                    f"若候选数超过该上限将被截断（日志会告警），全库打分表请依赖 --report-all[/]"
+                )
 
     lib_ligands = {
         lid: registry.ligands[lid] for lid in prepared_lib.ligand_ids if lid in registry.ligands
@@ -1108,7 +1343,26 @@ def run_screen_headless(
         out_dir=out_dir,
     )
     console.print(leaderboard_panel)
+    # P0a-2: the full-library table is a hard delivery requirement when requested.
+    if report.full_library_export_error:
+        console.print(
+            f"[bold #FF6B80]错误: 全库打分表导出失败 (--report-all): "
+            f"{report.full_library_export_error}[/]"
+        )
+        console.print("[dim]交付包缺少 full_library_scores.csv；详见 export_status.json[/dim]")
+        return 1
+    if report.chemotype_export_error:
+        console.print(f"[#FFC107]警告: 化学型留存率表导出失败: {report.chemotype_export_error}[/]")
+    _full_desc = (
+        "full_library_scores.csv"
+        if config.report_all
+        else "(已按 --no-report-all 跳过 full_library_scores.csv)"
+    )
     console.print(f"[bold #4EBA65]✓ 筛选完成![/bold #4EBA65] 产出目录: {out_dir}")
+    console.print(
+        f"[dim]交付文件: funnel.csv · screening_results.csv · {_full_desc} · "
+        "funnel_by_chemotype.csv · conf.txt · receptor.pdbqt · poses/[/dim]"
+    )
     return 0
 
 
@@ -1168,6 +1422,33 @@ def run_screen_headless(
     default=0.02,
     show_default=True,
     help="Tier 2 平衡精筛晋级比例 (按收敛性与张力能过滤)",
+)
+@click.option(
+    "--no-tiered-funnel",
+    is_flag=True,
+    default=False,
+    help="关闭三级级联漏斗，所有 Tier 1 打分分子直接进入单层交付 (不做比例裁剪)",
+)
+@click.option(
+    "--tier1-max",
+    type=click.IntRange(min=1),
+    default=1000,
+    show_default=True,
+    help="Tier 1 最多保留候选数上限 (与 --tier1-ratio 取小；ratio 1.0 时仍受此限制)",
+)
+@click.option(
+    "--tier2-max",
+    type=click.IntRange(min=1),
+    default=100,
+    show_default=True,
+    help="Tier 2 最多保留候选数上限 (与 --tier2-ratio 取小；ratio 1.0 时仍受此限制)",
+)
+@click.option(
+    "--report-all/--no-report-all",
+    "report_all",
+    default=True,
+    show_default=True,
+    help="始终导出全库打分表 full_library_scores.csv (每个已打分配体一行，不受漏斗裁剪影响；默认开启)",
 )
 @click.option(
     "--seeds",
@@ -1236,6 +1517,80 @@ def run_screen_headless(
     default=False,
     help="非交互/无头模式：跳过所有终端提问，参数不全直接报错退出",
 )
+# ---- P0a-4 / P0a-5 options (kept at the end of the block; see run_screen_headless) ----
+@click.option(
+    "--posecheck-gate",
+    type=click.Choice(POSECHECK_GATE_CHOICES, case_sensitive=False),
+    default="error",
+    show_default=True,
+    help=(
+        "PoseCheck 键长门禁: error=存在异常键长(如 19 Å 断键)的候选不进 Tier3/最终表, "
+        "warn=仅写入 Alerts 不拦截"
+    ),
+)
+@click.option(
+    "--prep-workers",
+    type=click.IntRange(min=1),
+    default=None,
+    help=(
+        "配体库 Stage 2 (3D 构象生成) 并行 fork 槽数, 每个分子独立 watchdog; "
+        f"默认 min(cpu, 32) 或 ${PREP_WORKERS_ENV}"
+    ),
+)
+@click.option(
+    "--prep-timeout",
+    type=click.FloatRange(min=0.0),
+    default=None,
+    help=(
+        "单个分子 3D 构象生成超时秒数, 超时子进程被终止并计入 prep_timeout "
+        f"(仅 --prep-workers > 1 生效); 默认 60 或 ${PREP_TIMEOUT_ENV}"
+    ),
+)
+@click.option(
+    "--min-heavy",
+    type=click.IntRange(min=1),
+    default=3,
+    show_default=True,
+    help="配体重原子数下限 (库清洗过滤)",
+)
+@click.option(
+    "--max-heavy",
+    type=click.IntRange(min=1),
+    default=120,
+    show_default=True,
+    help="配体重原子数上限 (库清洗过滤)",
+)
+@click.option(
+    "--dedup",
+    type=click.Choice(DEDUP_CHOICES, case_sensitive=False),
+    default="inchikey",
+    show_default=True,
+    help="InChIKey 去重 (与 TCM 模式无关, 保留来源列表); none=跳过",
+)
+# ---- P0b-6 / P0b-7 options (macrocycle routing + physiological pH) ----
+@click.option(
+    "--macrocycle-mode",
+    type=click.Choice(MACROCYCLE_MODE_CHOICES, case_sensitive=False),
+    default=DEFAULT_MACROCYCLE_MODE,
+    show_default=True,
+    help=(
+        "大环配体处理: rigid=刚性环准备(兼容 Uni-Dock/GNINA/PoseBusters), "
+        "flexible=Meeko 柔性环(仅 Vina), auto-split=非大环走 GPU、大环单独记账(默认)"
+    ),
+)
+@click.option(
+    "--physiological-ph",
+    type=click.FloatRange(min=0.0, max=14.0),
+    default=DEFAULT_PHYSIOLOGICAL_PH,
+    show_default=True,
+    help="配体库按生理 pH 质子化 (默认 7.4); 保留中性标准态请用 --no-ph-correction",
+)
+@click.option(
+    "--no-ph-correction",
+    is_flag=True,
+    default=False,
+    help="关闭 pH 7.4 质子化, 保留中性标准态 (与 --physiological-ph 同时给出时本开关优先)",
+)
 def screen_cli(
     receptor: Path | None,
     library: Path | None,
@@ -1245,6 +1600,10 @@ def screen_cli(
     anchor_residues: str,
     tier1_ratio: float,
     tier2_ratio: float,
+    no_tiered_funnel: bool,
+    tier1_max: int,
+    tier2_max: int,
+    report_all: bool,
     seeds: str,
     strain_threshold: float,
     engine: str,
@@ -1255,6 +1614,15 @@ def screen_cli(
     enable_gnina_rescore: bool,
     demo: bool,
     non_interactive: bool,
+    posecheck_gate: str,
+    prep_workers: int | None,
+    prep_timeout: float | None,
+    min_heavy: int,
+    max_heavy: int,
+    dedup: str,
+    macrocycle_mode: str,
+    physiological_ph: float,
+    no_ph_correction: bool,
 ) -> int:
     """Click entrypoint for `/screen` command."""
     try:
@@ -1285,6 +1653,19 @@ def screen_cli(
                 out_dir=out,
                 enable_gnina_rescore=enable_gnina_rescore,
                 demo=demo,
+                no_tiered_funnel=no_tiered_funnel,
+                tier1_max=tier1_max,
+                tier2_max=tier2_max,
+                report_all=report_all,
+                posecheck_gate=posecheck_gate,
+                prep_workers=prep_workers,
+                prep_timeout=prep_timeout,
+                min_heavy=min_heavy,
+                max_heavy=max_heavy,
+                dedup=dedup,
+                macrocycle_mode=macrocycle_mode,
+                physiological_ph=physiological_ph,
+                no_ph_correction=no_ph_correction,
             )
             if rc != 0:
                 sys.exit(rc)
@@ -1295,6 +1676,19 @@ def screen_cli(
             out=out,
             cpu=cpu,
             cpu_per_job=cpu_per_job,
+            no_tiered_funnel=no_tiered_funnel,
+            tier1_max=tier1_max,
+            tier2_max=tier2_max,
+            report_all=report_all,
+            posecheck_gate=posecheck_gate,
+            prep_workers=prep_workers,
+            prep_timeout=prep_timeout,
+            min_heavy=min_heavy,
+            max_heavy=max_heavy,
+            dedup=dedup,
+            macrocycle_mode=macrocycle_mode,
+            physiological_ph=physiological_ph,
+            no_ph_correction=no_ph_correction,
         )
         if rc != 0:
             sys.exit(rc)

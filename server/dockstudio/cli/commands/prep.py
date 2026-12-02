@@ -2,30 +2,118 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 from typing import Any
 
 from rich.text import Text
 
 from ...config import get_settings
+from ...models import Box
 from ...prep.ligand import prepare_ligand_from_file, prepare_ligand_from_smiles
-from ...prep.receptor import prepare_receptor
+from ...prep.receptor import BAD_RES_BOX_SHELL_A, prepare_receptor
 from ..ui import console, make_pane, prompt_path, select_one
 
 
-def run_prep_receptor_interactive(pdb_path: Path | None = None) -> tuple[Path, Any]:
-    """Interactive receptor preparation wizard."""
-    if not pdb_path:
-        pdb_path = prompt_path("请指定受体 PDB/mmCIF 文件路径")
+def add_receptor_prep_args(parser: argparse.ArgumentParser) -> None:
+    """Register the P0a-1 receptor-preparation gate flags on an argparse subparser.
 
+    Wire-up point for ``dockstudio prep receptor`` (the parser lives in
+    ``dockstudio.cli._build_parser``); every flag mirrors a ``prepare_receptor`` keyword
+    so the CLI and the API enforce the same contract (plan v2 §三).
+    """
+    g = parser.add_argument_group("receptor correctness gates (P0a-1)")
+    g.add_argument(
+        # NB: "--strict-receptor/--no-strict-receptor" is *click* syntax; argparse would
+        # register it as one literal option name and then reject --no-strict-receptor.
+        # BooleanOptionalAction is what actually generates both spellings.
+        "--strict-receptor",
+        action=argparse.BooleanOptionalAction,
+        dest="strict_receptor",
+        default=True,
+        help="block (default) when receptor.pdbqt has 0 polar hydrogens (HD) and when Meeko "
+        "fails (no OpenBabel fallback); --no-strict-receptor downgrades both to warnings",
+    )
+    g.add_argument(
+        "--his-states",
+        default=None,
+        metavar="SPEC",
+        help='explicit residue templates forwarded to meeko -n, e.g. "A:94,218,364=HIE" '
+        "(omitted: meeko default + warning, no guessing here)",
+    )
+    g.add_argument(
+        "--box-center",
+        default=None,
+        metavar="X,Y,Z",
+        help="docking box centre (A); enables the box-aware incomplete-side-chain grading "
+        f"({BAD_RES_BOX_SHELL_A:g} A shell rule)",
+    )
+    g.add_argument(
+        "--box-size",
+        default=None,
+        metavar="X,Y,Z",
+        help="docking box size (A); required together with --box-center",
+    )
+    g.add_argument(
+        "--allow-bad-res",
+        action="store_true",
+        help="downgrade 'incomplete side chain inside the box' from PreparationError to warning "
+        "and let meeko -x delete those residues",
+    )
+    g.add_argument(
+        "--chain",
+        default=None,
+        metavar="ID",
+        help="keep only this protein chain (and the co-crystal ligands on it) before cleaning; "
+        "an unknown chain is a hard error listing the available chains",
+    )
+
+
+def _parse_box(center: str | None, size: str | None) -> Box | None:
+    if center is None and size is None:
+        return None
+    if center is None or size is None:
+        raise ValueError("--box-center and --box-size must be given together")
+    try:
+        c = tuple(float(v) for v in center.split(","))
+        s = tuple(float(v) for v in size.split(","))
+    except ValueError as exc:
+        raise ValueError("--box-center/--box-size must be 'X,Y,Z' numbers") from exc
+    if len(c) != 3 or len(s) != 3:
+        raise ValueError("--box-center/--box-size must have exactly 3 components")
+    return Box(center=c, size=s)  # type: ignore[arg-type]
+
+
+def receptor_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Map parsed CLI flags onto ``prepare_receptor`` keyword arguments."""
+    return {
+        "box": _parse_box(getattr(args, "box_center", None), getattr(args, "box_size", None)),
+        "his_states": getattr(args, "his_states", None),
+        "allow_bad_res": bool(getattr(args, "allow_bad_res", False)),
+        "strict_receptor": bool(getattr(args, "strict_receptor", True)),
+        "chain": getattr(args, "chain", None),
+    }
+
+
+def run_prep_receptor(
+    pdb_path: Path,
+    out_dir: Path | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Non-interactive receptor preparation with the P0a-1 gates.
+
+    Keyword arguments are forwarded verbatim to ``prepare_receptor`` (``box``,
+    ``his_states``, ``allow_bad_res``, ``strict_receptor``).  Raises
+    ``PreparationError`` on a gate hit so the caller can exit non-zero instead of
+    silently continuing with a bad receptor.
+    """
     settings = get_settings()
-    out_dir = settings.prepared_dir / "receptors"
+    out_dir = out_dir or (settings.prepared_dir / "receptors")
     out_dir.mkdir(parents=True, exist_ok=True)
-
     with console.status(
         f"[bold #93A5FF]正在准备受体: {pdb_path.name} (加氢、去杂原子)...[/bold #93A5FF]"
     ):
-        receptor = prepare_receptor(pdb_path.read_bytes(), pdb_path.name, out_dir)
+        receptor = prepare_receptor(pdb_path.read_bytes(), pdb_path.name, out_dir, **kwargs)
 
     content = Text()
     content.append(f"✓ 受体文件: {pdb_path.name}\n", style="bold #4EBA65")
@@ -34,6 +122,14 @@ def run_prep_receptor_interactive(pdb_path: Path | None = None) -> tuple[Path, A
         f"• 包含多肽链: {', '.join(receptor.chains) if receptor.chains else '单链'}\n",
         style="#999999",
     )
+    if getattr(receptor, "chain_selected", None):
+        content.append(f"• 已限定链 (--chain): {receptor.chain_selected}\n", style="#B1B9F9")
+    if receptor.n_polar_h is not None:
+        content.append(f"• 极性氢 (HD): {receptor.n_polar_h}\n", style="#B1B9F9")
+    if receptor.his_states:
+        content.append(f"• 组氨酸态 (-n): {receptor.his_states}\n", style="#B1B9F9")
+    if receptor.altloc_resolved:
+        content.append(f"• altloc 消歧: {', '.join(receptor.altloc_resolved)}\n", style="#B1B9F9")
 
     if receptor.cocrystal_ligands:
         content.append(
@@ -54,6 +150,40 @@ def run_prep_receptor_interactive(pdb_path: Path | None = None) -> tuple[Path, A
             content.append(f"  ▲ {w}\n", style="#FFC107")
 
     console.print(make_pane("受体准备完成 (Receptor Prepared)", content))
+    return receptor
+
+
+def run_prep_receptor_interactive(
+    pdb_path: Path | None = None,
+    *,
+    strict_receptor: bool = True,
+    his_states: str | None = None,
+    box: Box | None = None,
+    allow_bad_res: bool = False,
+    chain: str | None = None,
+) -> tuple[Path, Any]:
+    """Interactive receptor preparation wizard.
+
+    Gate flags (``strict_receptor`` default True) follow plan v2 §三; a HD=0 receptor
+    raises ``PreparationError`` instead of being returned silently, and in strict mode a
+    Meeko failure is not absorbed by the OpenBabel fallback.
+    """
+    if not pdb_path:
+        pdb_path = prompt_path("请指定受体 PDB/mmCIF 文件路径")
+
+    settings = get_settings()
+    out_dir = settings.prepared_dir / "receptors"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    receptor = run_prep_receptor(
+        pdb_path,
+        out_dir,
+        box=box,
+        his_states=his_states,
+        allow_bad_res=allow_bad_res,
+        strict_receptor=strict_receptor,
+        chain=chain,
+    )
     return pdb_path, receptor
 
 

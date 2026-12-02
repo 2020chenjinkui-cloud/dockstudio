@@ -28,6 +28,7 @@ from dockstudio.prep.tcm import (
     deglycosylate_tcm_mol,
     desalt_and_filter,
     scan_pains_and_tcm_alerts,
+    standardize_tautomer_and_charge,
 )
 
 
@@ -168,8 +169,12 @@ def test_adversarial_100_percent_duplicates(settings) -> None:
     assert lib.n_ready == 1
     assert len(lib.ligand_ids) == 1
 
-    # Verify source_herbs contains all 30 origins
-    inchikey = Chem.MolToInchiKey(Chem.MolFromSmiles(smi))
+    # Verify source_herbs contains all 30 origins.
+    # P0b-7: dedup now runs on the pH 7.4 form, so the key is the carboxylate's.
+    expected_mol = standardize_tautomer_and_charge(
+        Chem.MolFromSmiles(smi), physiological_ph=7.4
+    )
+    inchikey = Chem.MolToInchiKey(expected_mol)
     assert inchikey in lib.source_herbs
     origins = lib.source_herbs[inchikey]
     assert len(origins) == n_entries

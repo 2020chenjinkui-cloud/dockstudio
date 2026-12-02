@@ -124,6 +124,17 @@ class LigandQCProfile(BaseModel):
     min_energy_kcal: float | None = None
     pains_alerts: list[str] = Field(default_factory=list)
     tcm_warnings: list[str] = Field(default_factory=list)
+    #: Physiological-pH protonation model (P0b-7).  ``None`` = no pH correction was
+    #: applied (the neutral standard state); ``7.4`` = the documented default.  The
+    #: *details* of what changed live in ``protonation_changes`` so a delivered
+    #: ligand can always be traced back to the neutral form it came from.
+    physiological_ph: float | None = None
+    #: Net formal charge after the pH model (0 for the neutral standard state).
+    net_charge: int = 0
+    #: One entry per corrected group, e.g.
+    #: ``[{"kind": "carboxylate", "from_charge": 0, "to_charge": -1, "pka": 4.8,
+    #:    "smiles": "C(=O)O"}]``.  Empty when nothing was changed.
+    protonation_changes: list[dict[str, Any]] = Field(default_factory=list)
 
     def model_post_init(self, __context: Any, /) -> None:
         """Harmonize dual naming conventions and evaluate pass_all."""
@@ -192,6 +203,17 @@ class PreparedLigand(BaseModel):
     min_energy_kcal: float | None = None
     derivative_type: Literal["original", "aglycone", "stereoisomer"] = "original"
     parent_id: str | None = None
+    #: Every parent this derivative came from, in discovery order (P0b-7).  A
+    #: shared aglycone hydrolysed from two different glycosides keeps both, so
+    #: the delivery table can show one row instead of two competing ones.
+    #: Entries are parent **IDs** (``<base_id>_glycoside``), matching
+    #: ``parent_id`` and the CSV ``Parent_ID`` column so the two join.
+    #: ``parent_id`` stays the canonical *first* parent for backward compatibility.
+    parent_ids: list[str] = Field(default_factory=list)
+    #: Human-readable names of the same parents, in the same order.  Kept apart
+    #: from ``parent_ids`` so the ID list stays a join key rather than a mix of
+    #: identifiers and labels.
+    parent_names: list[str] = Field(default_factory=list)
     #: Verdict of the ligand vs co-crystal comparison, when one was requested.
     identity: LigandIdentity | None = None
 
@@ -216,6 +238,21 @@ class PreparedReceptor(BaseModel):
     flex_pdbqt_path: str | None = None
     receptor_json_path: str | None = None
     parent_id: str | None = None
+    # P0a-1 receptor correctness provenance (all Optional so existing serialized
+    # receptors keep loading unchanged).
+    his_states: str | None = None  # template spec forwarded to meeko -n, e.g. "A:94,218,364=HIE"
+    #: Where ``his_states`` came from: ``"explicit"`` (``--his-states``), ``"inferred"``
+    #: (local hydrogen-bond-network heuristic, P0a-1) or ``None`` (nothing forwarded).
+    #: Kept separate from the spec itself so an audit can always tell a user decision from
+    #: a heuristic one -- inference is a geometry guess, never a chemical confirmation.
+    his_states_source: str | None = None
+    altloc_resolved: list[str] = Field(
+        default_factory=list
+    )  # ["GLU:A:352=B"] kept conformer per residue
+    n_polar_h: int | None = None  # HD atoms in receptor.pdbqt (HD gate evidence)
+    #: Chain kept by ``--chain`` (``None`` = every chain retained).  Provenance only:
+    #: ``chains`` above is always the truth about what ended up in the PDBQT.
+    chain_selected: str | None = None
 
 
 class PreparedLibrary(BaseModel):
@@ -231,6 +268,11 @@ class PreparedLibrary(BaseModel):
     n_dedup: int = 0
     n_chiral_fail: int = 0
     n_prep_fail: int = 0
+    #: Stage-2 conformer generation hit ``prep_timeout`` (watchdog kill).  Kept
+    #: separate from ``n_prep_fail`` (3D embedding / PDBQT *error*) so a hung
+    #: RDKit embed is never confused with a chemistry failure (P0a-5).  It is a
+    #: real preparation loss and closes the same mass balance as ``n_prep_fail``.
+    n_prep_timeout: int = 0
     n_ready: int = 0
     source_herbs: dict[str, list[str]] = Field(default_factory=dict)
     manifest: dict[str, Any] = Field(default_factory=dict)
@@ -243,6 +285,7 @@ class PreparedLibrary(BaseModel):
             "dedup": self.n_dedup,
             "chiral_failed": self.n_chiral_fail,
             "prep_failed": self.n_prep_fail,
+            "prep_timeout": self.n_prep_timeout,
             "dock_failed": 0,
             "docked_success": self.n_ready,
         }
@@ -525,6 +568,26 @@ class ScreeningConfig(BaseModel):
     enable_gnina_rescore: bool = True  # 启用 GNINA CNN 正交重打分 (GPU 可用时)
     engine: str = "vina"  # 首选引擎
     cpu: int = Field(default_factory=_default_cpu)
+    #: PoseCheck gate (P0a-4, plan v2 §三).  ``"error"`` (default) blocks a candidate
+    #: whose pose carries a *bond-length* issue (PoseBusters ``bond_length(s)`` /
+    #: builtin ``bond_length`` rule) from Tier 3 and from the final table; every
+    #: other PoseCheck issue stays an ``Alerts``-only warning.  ``"warn"`` restores
+    #: the previous "write the Alerts column, never block" behaviour.
+    posecheck_gate: str = "error"
+    #: Macrocycle handling (P0b-6, plan §P0b-6).  ``rigid`` prepares ``>= 12``-ring
+    #: ligands with rigid macrocycles (compatible with Uni-Dock/GNINA/PoseBusters);
+    #: ``flexible`` keeps Meeko's flexible-ring default (Vina only); ``auto-split``
+    #: (default) routes non-macrocyclic ligands to the GPU path and accounts
+    #: macrocycles separately.  Declared as a ``Literal`` so a typo is a
+    #: configuration error instead of a silent fallback.
+    macrocycle_mode: Literal["rigid", "flexible", "auto-split"] = "auto-split"
+    #: Full-library export switch (P0a-2).  ``True`` (default) writes
+    #: ``full_library_scores.csv`` (one row per docked ligand, never trimmed by the
+    #: funnel); ``False`` means the runner must not produce the file at all - the
+    #: CLI flag is a real export switch, not a "write it and delete it afterwards"
+    #: post-processing step (that would leave a silent residue when the unlink
+    #: fails and would delete a product the checkpoint already paid for).
+    report_all: bool = True
 
 
 class ScreeningCandidateRow(BaseModel):
@@ -565,7 +628,8 @@ class ScreeningFunnelReport(BaseModel):
     Mass-conservation invariants (both must hold, see :attr:`is_conserved`):
 
     1. Preparation stage:
-       ``n_raw - (n_desalt_fail + n_dedup + n_chiral_fail + n_prep_fail) == n_ready``
+       ``n_raw - (n_desalt_fail + n_dedup + n_chiral_fail + n_prep_fail + n_prep_timeout)
+       == n_ready``
     2. Docking + funnel stage:
        ``n_ready + n_aglycone_generated - (n_dock_failed + n_funnel_filtered) == n_docked_success``
 
@@ -573,10 +637,20 @@ class ScreeningFunnelReport(BaseModel):
     added to the docking pool (they are derivatives, not new library entries, so
     they must be disclosed explicitly instead of silently inflating the pool).
     ``n_funnel_filtered`` records molecules eliminated by the hierarchical funnel
-    thresholds (Tier-1/Tier-2 ratio cut-offs, convergence/strain QC rejection) and
-    is deliberately kept separate from ``n_dock_failed`` (engine crashes), so that
-    "正常淘汰" and "对接程序失败" never share the same accounting bucket.
+    thresholds (Tier-1/Tier-2 ratio cut-offs, convergence/strain QC rejection, the
+    PoseCheck bond-length gate) and is deliberately kept separate from
+    ``n_dock_failed`` (engine crashes), so that "正常淘汰" and "对接程序失败" never
+    share the same accounting bucket.
 
+    ``n_prep_timeout`` is the Stage-2 watchdog bucket (P0a-5): a conformer
+    generation that exceeded ``prep_timeout`` and was killed.  It is a real
+    preparation loss (it closes the same identity as ``n_prep_fail``) but is kept
+    as its own counter so a hung embed is never reported as a chemistry failure.
+
+    ``n_posecheck_gated`` counts candidates the ``posecheck_gate="error"`` rule
+    removed from the final table because of a bond-length issue (P0a-4).  It is a
+    *sub-count* of ``n_funnel_filtered`` - published separately for the audit
+    trail, never added on top of it.
     ``n_aborted`` is a fourth bucket: molecules the run never got to because it was
     cancelled or hard-aborted.  Folding those into ``n_funnel_filtered`` used to make
     a truncated run look conserved, which is exactly the failure mode this field
@@ -589,6 +663,7 @@ class ScreeningFunnelReport(BaseModel):
     n_dedup: int = 0
     n_chiral_fail: int = 0
     n_prep_fail: int = 0
+    n_prep_timeout: int = 0
     n_ready: int = 0
     n_tier1_in: int = 0
     n_tier1_out: int = 0
@@ -601,6 +676,9 @@ class ScreeningFunnelReport(BaseModel):
     n_funnel_filtered: int = 0
     n_dock_failed: int = 0
     n_docked_success: int = 0
+    #: Candidates removed by the PoseCheck bond-length gate (already inside
+    #: ``n_funnel_filtered``; see the class docstring).
+    n_posecheck_gated: int = 0
     #: Molecules never evaluated because the run was cancelled or hard-aborted.
     #: Kept as its own bucket so a truncated run cannot masquerade as a complete one:
     #: without it, un-evaluated molecules were absorbed into ``n_funnel_filtered``
@@ -609,11 +687,25 @@ class ScreeningFunnelReport(BaseModel):
     funnel_csv_path: str | None = None
     checkpoint_path: str | None = None
     results_csv_path: str | None = None
+    #: P0a-2: non-None when ``--report-all`` was requested but
+    #: ``full_library_scores.csv`` could not be written.  A swallowed export
+    #: failure used to return a "successful" report while silently dropping 98.5%
+    #: of the paid-for scores, so this is a machine-readable hard failure (the CLI
+    #: exits non-zero and ``verify`` fails T5 when ``export_status.json`` says so).
+    full_library_export_error: str | None = None
+    #: P0a-3: same for the chemotype retention table (advisory, not fatal).
+    chemotype_export_error: str | None = None
     candidates: list[ScreeningCandidateRow] = Field(default_factory=list)
 
     @property
     def prep_losses(self) -> int:
-        return self.n_desalt_fail + self.n_dedup + self.n_chiral_fail + self.n_prep_fail
+        return (
+            self.n_desalt_fail
+            + self.n_dedup
+            + self.n_chiral_fail
+            + self.n_prep_fail
+            + self.n_prep_timeout
+        )
 
     @property
     def n_docking_pool(self) -> int:
@@ -636,6 +728,11 @@ class ScreeningFunnelReport(BaseModel):
         return prep_conserved and dock_conserved
 
     @property
+    def exports_ok(self) -> bool:
+        """True when every *required* delivery artefact was actually written."""
+        return self.full_library_export_error is None
+
+    @property
     def is_conserved(self) -> bool:
         """Books balance **and** nothing was abandoned -- i.e. a complete run.
 
@@ -654,9 +751,13 @@ class ScreeningFunnelReport(BaseModel):
             ("dedup", self.n_dedup),
             ("chiral_failed", self.n_chiral_fail),
             ("prep_failed", self.n_prep_fail),
+            ("prep_timeout", self.n_prep_timeout),
             ("tier1_filtered", self.n_tier1_filtered),
             ("tier2_filtered", self.n_tier2_filtered),
             ("funnel_filtered", self.n_funnel_filtered),
+            # Audit sub-count of funnel_filtered (P0a-4); /verify T5 reads only
+            # funnel_filtered, so this row is informational and never additive.
+            ("posecheck_gated", self.n_posecheck_gated),
             ("dock_failed", self.n_dock_failed),
             ("docked_success", self.n_docked_success),
         ]

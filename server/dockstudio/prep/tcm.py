@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import math
+from typing import Any, Literal
 
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Descriptors
@@ -633,7 +634,17 @@ def generate_conformers_and_min_energy(
     - Uses useMacrocycleTorsions=True and useSmallRingTorsions=True.
     - Minimizes all conformers using MMFF94s (fallback to UFF).
     - Returns (best_single_conformer_mol, global_min_energy_kcal).
+
+    Pass 2 (``useRandomCoords``) is **bounded** (P0a-5): random-coordinate embedding
+    is the step that hangs on flexible macrocycles / glycosides, so the fallback
+    asks for at most ``min(2, num_confs)`` conformers with ``maxIterations=50``.
+    Pass 1 is unchanged, so every molecule that already embedded is unaffected;
+    only the pathological fallback loses ensemble breadth (2 conformers instead of
+    ``num_confs``), which is exactly the trade the lab patch validated.
     """
+    # ``numConfs`` must be >= 1 for RDKit; a caller passing 0/negative would
+    # otherwise make the capped fallback ask for an impossible ensemble.
+    num_confs = max(1, int(num_confs))
     mol = Chem.AddHs(mol)
     params = AllChem.ETKDGv3()
     params.useMacrocycleTorsions = True
@@ -642,8 +653,13 @@ def generate_conformers_and_min_energy(
 
     cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=num_confs, params=params))
     if not cids:
+        # Pass 2 fallback (lab-validated watchdog patch, P0a-5): random-coordinate
+        # embedding is the path that hangs on flexible macrocycles / glycosides, so
+        # it is capped - at most 2 conformers and 50 embedding iterations - instead
+        # of retrying the full ensemble unbounded.  Pass 1 above is unchanged.
         params.useRandomCoords = True
-        cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=num_confs, params=params))
+        params.maxIterations = 50
+        cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=min(2, num_confs), params=params))
         if not cids:
             if AllChem.EmbedMolecule(mol, params) == 0:
                 cids = [0]
@@ -742,26 +758,223 @@ def scan_pains_and_tcm_alerts(mol: Chem.Mol) -> LigandQCProfile:
 
 _PAT_CARBOXYLIC_ACID = Chem.MolFromSmarts("[CX3](=O)[OX2H1]")
 
+#: Aliphatic (sp3) basic amine: triethylamine / quinuclidine / pyrrolidine type.
+#: Deliberately excludes the groups whose lone pair is delocalised and therefore
+#: *not* protonated at pH 7.4 - amide, sulfonamide, aniline (N-aryl), nitrile,
+#: imine/azo, N-N/O/S, and anything already carrying a formal charge.
+_PAT_ALIPHATIC_BASE = Chem.MolFromSmarts(
+    "[NX3;H2,H1,H0;!$(N[#6]=[O,S,N]);!$(NS(=O)=O);!$(N=*);!$(N#*);"
+    "!$([N+]);!$(Nc);!$(N[N,O,S]);!$(NC#N)]"
+)
 
-def _apply_physiological_ph(mol: Chem.Mol, ph: float) -> Chem.Mol:
-    """Opt-in carboxylate deprotonation correction for a physiological pH model.
+#: Pyridine-like aromatic nitrogen (6-ring, no H).  Excludes pyrrole/indole/
+#: imidazole ``[nH]`` (already carries its H) and 5-ring ``n`` such as the
+#: imidazole N3 (pKa ~7.0, left neutral to avoid over-charging at 7.4).
+_PAT_PYRIDINE_BASE = Chem.MolFromSmarts("[nX2;H0;r6]")
 
-    Kept deliberately minimal: only explicit carboxylic acids are deprotonated above
-    their typical pKa (~4.8), which is enough to make pH-conditional runs reproducible
-    without perturbing the neutral standard state used by default.
+#: pKa thresholds.  A group is corrected only when the target pH is clearly on the
+#: ionised side, so a run at pH 5 does not flip a carboxylic acid that is still
+#: ~60 % protonated there.
+_PKA_CARBOXYLIC_ACID = 4.8
+_PKA_ALIPHATIC_AMINE = 10.0
+_PKA_PYRIDINE = 5.2
+#: |pH - pKa| inside this window is "genuinely mixed" and is left untouched.
+_PH_TRANSITION_BAND = 0.7
+
+#: Inclusive bounds of a physically meaningful aqueous pH.
+PH_MIN = 0.0
+PH_MAX = 14.0
+
+
+def validate_physiological_ph(ph: float | None, *, allow_none: bool = True) -> float | None:
+    """Validate a physiological-pH value and return it as ``float``.
+
+    ``None`` means "no pH correction" and passes through untouched (that is the
+    ``--no-ph-correction`` opt-out, not an invalid value).
+
+    Everything else must be a **finite** number inside the aqueous scale
+    ``[0, 14]``.  The check is deliberately strict because every arithmetic
+    comparison in :func:`_protonation_plan` silently misbehaves otherwise:
+
+    * ``NaN``: ``abs(nan - pka) <= band`` is False *and* ``nan > pka`` is False,
+      so ``_band`` fell through to ``"reverse"`` and every basic group was
+      protonated - a completely fabricated result for a value the caller never
+      actually supplied.
+    * ``+Inf`` / ``-Inf``: comparisons are one-sided, so the correction silently
+      never fired while the run still reported a pH-corrected library.
+
+    Raises ``PreparationError`` (imported lazily so this module stays importable
+    in the standalone/no-pydantic path used by the fallback classes above).
     """
-    if ph < 5.5:
-        return mol
+    if ph is None:
+        if allow_none:
+            return None
+        raise ValueError("physiological_ph is required but was None")
     try:
-        editable = Chem.RWMol(mol)
+        value = float(ph)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"physiological_ph 必须是数值，收到 {ph!r}") from exc
+    if not math.isfinite(value):
+        raise _ph_error(f"physiological_ph 必须是有限数值（收到 {value!r}）")
+    if value < PH_MIN or value > PH_MAX:
+        raise _ph_error(
+            f"physiological_ph 必须落在 [{PH_MIN:g}, {PH_MAX:g}] 内（收到 {value:g}）"
+        )
+    return value
+
+
+def _ph_error(message: str) -> Exception:
+    """Build the pH validation error, preferring the project's ``PreparationError``."""
+    try:
+        from ..models import PreparationError
+
+        return PreparationError(message)
+    except Exception:  # pragma: no cover - standalone/no-pydantic fallback
+        return ValueError(message)
+
+
+def _protonation_plan(mol: Chem.Mol, ph: float) -> list[dict[str, Any]]:
+    """Describe the pH-driven changes for ``mol`` without modifying it.
+
+    Returns one dict per correction site::
+
+        {"kind": "carboxylate" | "ammonium" | "pyridinium",
+         "atoms": [int, ...], "from_charge": int, "to_charge": int,
+         "pka": float, "smiles": "<the group as matched>"}
+
+    ``ph`` is validated first (see :func:`validate_physiological_ph`): a
+    non-finite or out-of-range value raises instead of producing a plan built
+    from meaningless comparisons.
+
+    Exposed separately from :func:`_apply_physiological_ph` so the caller can
+    record *what* changed in ``qc_profile`` (plan P0b-7: "质子化变更明细写入
+    ligand 的 qc_profile") even when the coordinate-bearing Mol is not handy.
+    """
+    ph = validate_physiological_ph(ph, allow_none=False)
+    plan: list[dict[str, Any]] = []
+    if ph <= 0:
+        return plan
+
+    def _band(pka: float) -> str | None:
+        """'forward' / 'reverse' / None when pH sits in the transition band."""
+        if abs(ph - pka) <= _PH_TRANSITION_BAND:
+            return None
+        return "forward" if ph > pka else "reverse"
+
+    # 1. Carboxylic acids -> carboxylate (deprotonate) above pKa.
+    if _band(_PKA_CARBOXYLIC_ACID) == "forward":
         for match in mol.GetSubstructMatches(_PAT_CARBOXYLIC_ACID):
-            oxy_idx = match[2]
-            oxygen = editable.GetAtomWithIdx(oxy_idx)
+            oxygen = mol.GetAtomWithIdx(match[2])
             if oxygen.GetFormalCharge() != 0:
                 continue
-            oxygen.SetFormalCharge(-1)
-            oxygen.SetNumExplicitHs(0)
-            oxygen.SetNoImplicit(True)
+            plan.append(
+                {
+                    "kind": "carboxylate",
+                    "atoms": [int(i) for i in match],
+                    "from_charge": 0,
+                    "to_charge": -1,
+                    "pka": _PKA_CARBOXYLIC_ACID,
+                    "smiles": _group_smiles(mol, match),
+                }
+            )
+
+    # 2. Aliphatic amines -> ammonium (protonate) below pKa.
+    if _band(_PKA_ALIPHATIC_AMINE) == "reverse":
+        for match in mol.GetSubstructMatches(_PAT_ALIPHATIC_BASE):
+            nitrogen = mol.GetAtomWithIdx(match[0])
+            if nitrogen.GetFormalCharge() != 0:
+                continue
+            plan.append(
+                {
+                    "kind": "ammonium",
+                    "atoms": [int(match[0])],
+                    "from_charge": 0,
+                    "to_charge": 1,
+                    "pka": _PKA_ALIPHATIC_AMINE,
+                    "smiles": _group_smiles(mol, match),
+                }
+            )
+
+    # 3. Pyridine-like aromatic N -> pyridinium (protonate) below pKa.
+    if _band(_PKA_PYRIDINE) == "reverse":
+        for match in mol.GetSubstructMatches(_PAT_PYRIDINE_BASE):
+            nitrogen = mol.GetAtomWithIdx(match[0])
+            if nitrogen.GetFormalCharge() != 0:
+                continue
+            plan.append(
+                {
+                    "kind": "pyridinium",
+                    "atoms": [int(match[0])],
+                    "from_charge": 0,
+                    "to_charge": 1,
+                    "pka": _PKA_PYRIDINE,
+                    "smiles": _group_smiles(mol, match),
+                }
+            )
+    return plan
+
+
+def _group_smiles(mol: Chem.Mol, match: tuple[int, ...]) -> str:
+    """Best-effort SMILES of just the matched atoms (for the qc_profile audit trail)."""
+    try:
+        return Chem.MolFragmentToSmiles(mol, atomsToUse=list(match), canonical=True)
+    except Exception:  # pragma: no cover - defensive
+        return ""
+
+
+def _apply_physiological_ph(mol: Chem.Mol, ph: float) -> Chem.Mol:
+    """Apply a physiological-pH protonation model (P0b-7).
+
+    Three functional groups are handled, each against its own pKa and only when
+    ``ph`` is clearly on the ionised side (a ±0.7 pH unit band around the pKa is
+    left neutral, because there the species is genuinely mixed and picking one
+    form would be an arbitrary choice dressed up as chemistry):
+
+    ==================  ======  ==========================================
+    group               pKa     change at pH 7.4
+    ==================  ======  ==========================================
+    carboxylic acid     4.8     ``-COOH``  -> ``-COO-``   (deprotonate)
+    aliphatic amine     10.0    ``-NR2``   -> ``-NR2H+``  (protonate)
+    pyridine-like N     5.2     ``=N-``    -> ``=NH+-``   (protonate)
+    ==================  ======  ==========================================
+
+    Amides, sulfonamides, anilines, nitriles and pyrrole/indole ``[nH]`` are left
+    alone: their lone pair is delocalised, so they are not basic at pH 7.4 and
+    charging them would be a chemistry error, not a pH model.
+
+    The molecule is *not* modified in place; a new Mol is returned.  Any failure
+    of the *chemistry* is logged and the input returned unchanged (a pH
+    correction must never be the reason a library fails to prepare).
+
+    An invalid ``ph`` is a different matter and is **not** swallowed: it is a
+    caller error, and silently returning the neutral molecule would let a run
+    advertise a pH correction it never applied.  Validation therefore happens
+    before the defensive ``try`` block.
+    """
+    ph = validate_physiological_ph(ph, allow_none=False)
+    if ph <= 0:
+        return mol
+    try:
+        changes = _protonation_plan(mol, ph)
+        if not changes:
+            return mol
+        editable = Chem.RWMol(mol)
+        for change in changes:
+            if change["kind"] == "carboxylate":
+                oxygen = editable.GetAtomWithIdx(change["atoms"][2])
+                oxygen.SetFormalCharge(-1)
+                oxygen.SetNumExplicitHs(0)
+                oxygen.SetNoImplicit(True)
+            elif change["kind"] == "ammonium":
+                nitrogen = editable.GetAtomWithIdx(change["atoms"][0])
+                nitrogen.SetFormalCharge(1)
+                nitrogen.SetNumExplicitHs(min(4, nitrogen.GetTotalNumHs() + 1))
+                nitrogen.SetNoImplicit(True)
+            elif change["kind"] == "pyridinium":
+                nitrogen = editable.GetAtomWithIdx(change["atoms"][0])
+                nitrogen.SetFormalCharge(1)
+                nitrogen.SetNumExplicitHs(1)
+                nitrogen.SetNoImplicit(True)
         corrected = editable.GetMol()
         Chem.SanitizeMol(corrected)
         return corrected

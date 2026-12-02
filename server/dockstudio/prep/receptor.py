@@ -26,7 +26,7 @@ from openbabel import openbabel as ob
 
 from ..degradation import LEDGER
 from ..logging import get_logger
-from ..models import CocrystalLigand, PreparationError, PreparedReceptor
+from ..models import Box, CocrystalLigand, PreparationError, PreparedReceptor
 
 log = get_logger("prep.receptor")
 
@@ -72,10 +72,52 @@ _EXCLUDE = _WATERS | {
 }
 
 
+#: Distance (A) from the docking-box centre inside which an incomplete side chain blocks
+#: preparation (plan v2 P0a-1 ">10 A" rule).  Residues further out are deleted by meeko -x.
+BAD_RES_BOX_SHELL_A = 10.0
+
+#: Histidine residue names, including the Amber/GROMACS protonation-state variants.
+_HIS_RESNAMES = frozenset({"HIS", "HID", "HIE", "HIP", "HSD", "HSE", "HSP", "HISH", "HISD", "HISE"})
+
+#: Residues whose protonation state is already explicit in the input structure; they are
+#: never re-assigned by the inference below.
+_HIS_EXPLICIT = frozenset({"HID", "HIE", "HIP", "HSD", "HSE", "HSP", "HISH", "HISD", "HISE"})
+
+#: Heavy-atom cutoff (A) for "this ring nitrogen has a hydrogen-bond acceptor nearby".
+#: A good N...O hydrogen bond is 2.8-3.2 A; 3.5 A is a deliberately generous shell.
+HIS_HBOND_CUTOFF_A = 3.5
+
+#: An acceptor whose direction from the ring nitrogen lies within ~60 deg of the ring
+#: interior is discarded: an sp2 ring nitrogen's lone pair points *outward* in the ring
+#: plane, so a partner over the ring face is not a hydrogen bond.  This is a coarse but
+#: deterministic outward-side test, not a full H-bond geometry validation.
+HIS_RING_ANGLE_COS = 0.5
+
+#: Ring atoms used to build the centroid and plane for the outward-side test.
+_HIS_RING_ATOMS = ("CG", "ND1", "CD2", "CE1", "NE2")
+
+#: An sp2 ring nitrogen's lone pair lies *in* the imidazole plane, so an acceptor far out
+#: of that plane cannot accept a hydrogen bond from it.  1.5 A at a 3 A contact is ~30 deg,
+#: a deliberately loose bound: the check exists to reject ring-face stacking, not to
+#: demand ideal geometry.
+HIS_RING_PLANE_TOL_A = 1.5
+
+#: A meeko ``-n`` template name: a bare residue name, never a ``chain:resnum`` spec.
+_HIS_TEMPLATE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,3}$")
+
+#: Acceptor elements.  Nitrogen is deliberately excluded: backbone and side-chain N are
+#: normally donors, so counting them as acceptors would fabricate partners.  Waters and
+#: co-crystal ligands are HETATM and are excluded by the ``record == "ATOM"`` filter, so
+#: neither a crystallographic water nor a ligand can bias the assignment.
+_HIS_ACCEPTOR_ELEMENTS = frozenset({"O", "S"})
+
+
 class _PdbRecord:
     def __init__(self, line: str):
         self.line = line
         self.record = line[0:6].strip()
+        self.name = line[12:16].strip()
+        self.altloc = line[16:17].strip()
         self.resname = line[17:20].strip()
         self.chain = line[21:22].strip() or "_"
         self.resseq = line[22:26].strip()
@@ -89,6 +131,13 @@ class _PdbRecord:
             self.z = float(line[46:54])
         except ValueError as exc:
             raise PreparationError(f"malformed ATOM/HETATM record: {line!r}") from exc
+        # PDB cols 55-60; absent/blank in stripped structures -> None (treated as 1.0)
+        try:
+            self.occupancy: float | None = (
+                float(line[54:60]) if len(line) >= 60 and line[54:60].strip() else None
+            )
+        except ValueError:
+            self.occupancy = None
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -105,6 +154,510 @@ def _parse_pdb(text: str) -> list[_PdbRecord]:
         if len(line) >= 54 and line.startswith(("ATOM  ", "HETATM")):
             records.append(_PdbRecord(line))
     return records
+
+
+def _blank_altloc_column(record: _PdbRecord) -> _PdbRecord:
+    """Return a copy of ``record`` with PDB column 17 (altloc) blanked, label preserved."""
+    line = record.line
+    if len(line) < 17 or line[16:17] == " ":
+        return record
+    clone = _PdbRecord.__new__(_PdbRecord)
+    clone.__dict__.update(record.__dict__)
+    clone.line = line[:16] + " " + line[17:]
+    return clone
+
+
+def _resolve_altlocs(records: list[_PdbRecord]) -> tuple[list[_PdbRecord], list[str]]:
+    """Keep one alternate conformer per (resname, chain, resnum, icode, atomname).
+
+    Selection rule: highest occupancy wins; ties keep altloc ``A``; atoms without an
+    altloc label are never touched.  The choice is made *per residue* (all atoms of a
+    residue share one altloc label in a well-formed PDB) so that a residue is never
+    assembled from mixed conformers.  Dropped labels are reported per residue in the
+    returned warnings, e.g. ``altloc resolved: GLU A 352 kept B (occ 0.55), dropped A (9 atoms)``.
+
+    The kept records are re-emitted with the altloc column (17) blanked: meeko refuses a
+    whole structure that still carries an altloc label ("Residues with alternate
+    location: ['A:352'] ... specify wanted_altloc or default_altloc"), and OpenBabel would
+    re-do its own (occupancy-blind) choice.  Blanking the column is how the single kept
+    conformer is handed downstream.  ``record.altloc`` keeps the original label so the
+    choice stays reportable.
+    """
+    labelled = [r for r in records if r.altloc]
+    if not labelled:
+        return list(records), []
+
+    # Per residue: best occupancy seen for each altloc label (blank occ -> 1.0).
+    best_occ: dict[tuple[str, str, str, str], dict[str, float]] = defaultdict(dict)
+    for r in labelled:
+        o = r.occupancy if r.occupancy is not None else 1.0
+        bucket = best_occ[r.key]
+        bucket[r.altloc] = max(bucket.get(r.altloc, 0.0), o)
+
+    def _preference(label: str, occ: float) -> tuple[float, int, str]:
+        # lower is better: highest occupancy first, then 'A', then alphabetical
+        return (-occ, 0 if label == "A" else 1, label)
+
+    keep_label = {
+        key: min(labels, key=lambda lab: _preference(lab, labels[lab]))
+        for key, labels in best_occ.items()
+    }
+
+    kept: list[_PdbRecord] = []
+    dropped: dict[tuple[str, str, str, str, str, str], int] = defaultdict(int)
+    for r in records:
+        if r.altloc and keep_label.get(r.key) != r.altloc:
+            dropped[(r.resname, r.chain, r.resseq, r.icode, r.altloc, keep_label[r.key])] += 1
+            continue
+        kept.append(_blank_altloc_column(r) if r.altloc else r)
+
+    warnings: list[str] = []
+    reported: set[tuple[str, str, str, str, str]] = set()
+    for (resname, chain, resseq, icode, alt, best), n in sorted(dropped.items()):
+        if (resname, chain, resseq, icode, alt) in reported:
+            continue
+        reported.add((resname, chain, resseq, icode, alt))
+        warnings.append(
+            f"altloc resolved: {resname} {chain} {resseq}{icode} kept {best} "
+            f"(occ {best_occ[(resname, chain, resseq, icode)][best]:.2f}), "
+            f"dropped {alt} ({n} atoms)"
+        )
+    return kept, warnings
+
+
+# Reference heavy-atom inventories for the 20 standard residues.  Used only to
+# *detect* incomplete side chains (count present unique heavy atoms vs. this
+# set); the chemistry itself is assigned by meeko's residue templates.
+_RESIDUE_HEAVY_ATOMS: dict[str, frozenset[str]] = {
+    "GLY": frozenset(["N", "CA", "C", "O"]),
+    "ALA": frozenset(["N", "CA", "C", "O", "CB"]),
+    "SER": frozenset(["N", "CA", "C", "O", "CB", "OG"]),
+    "CYS": frozenset(["N", "CA", "C", "O", "CB", "SG"]),
+    "THR": frozenset(["N", "CA", "C", "O", "CB", "OG1", "CG2"]),
+    "PRO": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD"]),
+    "VAL": frozenset(["N", "CA", "C", "O", "CB", "CG1", "CG2"]),
+    "LEU": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2"]),
+    "ILE": frozenset(["N", "CA", "C", "O", "CB", "CG1", "CG2", "CD1"]),
+    "MET": frozenset(["N", "CA", "C", "O", "CB", "CG", "SD", "CE"]),
+    "ASP": frozenset(["N", "CA", "C", "O", "CB", "CG", "OD1", "OD2"]),
+    "ASN": frozenset(["N", "CA", "C", "O", "CB", "CG", "OD1", "ND2"]),
+    "GLU": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD", "OE1", "OE2"]),
+    "GLN": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD", "OE1", "NE2"]),
+    "LYS": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD", "CE", "NZ"]),
+    "ARG": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"]),
+    "HIS": frozenset(["N", "CA", "C", "O", "CB", "CG", "ND1", "CD2", "CE1", "NE2"]),
+    "PHE": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"]),
+    "TYR": frozenset(["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"]),
+    "TRP": frozenset(
+        ["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"]
+    ),
+}
+
+
+def _select_chain(
+    records: list[_PdbRecord], chain: str | None
+) -> tuple[list[_PdbRecord], list[str]]:
+    """Keep only ``chain`` (protein *and* co-crystal HETATM groups) when it is given.
+
+    Selection happens on the parsed records, i.e. before altloc resolution, co-crystal
+    extraction, ``receptor_clean.pdb``/``receptor_protein.pdb`` writing and meeko, so
+    every downstream artifact describes the same chain -- a receptor whose protein is
+    chain A but whose "co-crystal ligand" sits on chain B would silently produce a box
+    in the wrong pocket.
+
+    ``chain`` must exist among the ATOM records; otherwise ``PreparationError`` lists
+    the available chains instead of quietly returning an empty/garbage receptor.
+    """
+    if chain is None:
+        return records, []
+    wanted = chain.strip()
+    if not wanted:
+        raise PreparationError("--chain must not be empty; omit it to keep every chain")
+    if len(wanted) > 1:
+        raise PreparationError(
+            f"unsupported --chain {chain!r}: this PDB reader supports one-character chain IDs"
+        )
+
+    available = sorted({r.chain for r in records if r.record == "ATOM"})
+    if wanted not in available:
+        raise PreparationError(
+            f"chain {wanted!r} not found in receptor (protein chains: {', '.join(available) or 'none'})"
+        )
+
+    kept = [r for r in records if r.chain == wanted]
+    dropped = [r for r in records if r.chain != wanted]
+    n_prot_kept = sum(1 for r in kept if r.record == "ATOM")
+    n_prot_dropped = sum(1 for r in dropped if r.record == "ATOM")
+    n_het_kept = sum(1 for r in kept if r.record == "HETATM")
+    n_het_dropped = sum(1 for r in dropped if r.record == "HETATM")
+    dropped_chains = sorted({r.chain for r in dropped})
+
+    warnings = [
+        (
+            f"chain selection: kept chain {wanted} ({n_prot_kept} protein atoms, "
+            f"{n_het_kept} HETATM); dropped chain(s) {', '.join(dropped_chains) or 'none'} "
+            f"({n_prot_dropped} protein atoms, {n_het_dropped} HETATM) -- co-crystal ligands "
+            "follow their own chain, so only ligands on the kept chain are reported"
+        )
+    ]
+    return kept, warnings
+
+
+def _histidine_residues(records: list[_PdbRecord]) -> list[str]:
+    """``["HIS A 94", ...]`` -- residues whose protonation state meeko must decide."""
+    seen: list[str] = []
+    for r in records:
+        if r.record != "ATOM" or r.resname not in _HIS_RESNAMES:
+            continue
+        label = f"{r.resname} {r.chain} {r.resseq}{r.icode}"
+        if label not in seen:
+            seen.append(label)
+    return seen
+
+
+def _his_ring_plane(
+    atoms: dict[str, tuple[float, float, float]],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """Return ``(centroid, unit_normal)`` of the imidazole ring, or ``None`` if degenerate."""
+    pts = [atoms[n] for n in _HIS_RING_ATOMS if n in atoms]
+    if len(pts) < 3:
+        return None
+    n = len(pts)
+    centroid = (sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n, sum(p[2] for p in pts) / n)
+    # Widest-spread pair gives the most stable first basis vector.
+    best = None
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            d = sum((pts[i][k] - pts[j][k]) ** 2 for k in range(3))
+            if best is None or d > best[0]:
+                best = (d, i, j)
+    if best is None or best[0] < 1e-6:
+        return None
+    i, j = best[1], best[2]
+    u = tuple(pts[j][k] - pts[i][k] for k in range(3))
+    unorm = sum(c * c for c in u) ** 0.5
+    u = tuple(c / unorm for c in u)
+    # normal = u x v with v = (centroid - pts[i]); fall back to another vertex if collinear
+    for k in range(len(pts)):
+        v = tuple(pts[k][m] - pts[i][m] for m in range(3))
+        nx = u[1] * v[2] - u[2] * v[1]
+        ny = u[2] * v[0] - u[0] * v[2]
+        nz = u[0] * v[1] - u[1] * v[0]
+        nlen = (nx * nx + ny * ny + nz * nz) ** 0.5
+        if nlen > 1e-3:
+            return centroid, (nx / nlen, ny / nlen, nz / nlen)
+    return None
+
+
+def _his_hbond_partners(
+    nd_xyz: tuple[float, float, float],
+    ring: tuple[tuple[float, float, float], tuple[float, float, float]],
+    acceptors: list[tuple[str, tuple[float, float, float]]],
+) -> list[tuple[float, str]]:
+    """Acceptors within ``HIS_HBOND_CUTOFF_A`` that could H-bond to one ring nitrogen.
+
+    Returns ``[(distance, label), ...]`` sorted nearest-first.  Two geometry filters apply,
+    both deliberately conservative because this is a heuristic, not a chemical proof:
+
+    * **outward** -- the acceptor must not lie toward the ring interior; an sp2 nitrogen's
+      lone pair points out of the ring, so an acceptor over the ring atoms is not a partner.
+    * **in-plane** -- the acceptor must be roughly in the imidazole plane
+      (:data:`HIS_RING_PLANE_TOL_A`); a partner stacked over the ring face is excluded.
+
+    Together these keep a single backbone carbonyl that merely sits above the ring from
+    being credited to both nitrogens.
+    """
+    centroid, normal = ring
+    out: list[tuple[float, str]] = []
+    for label, (ax, ay, az) in acceptors:
+        dx, dy, dz = ax - nd_xyz[0], ay - nd_xyz[1], az - nd_xyz[2]
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+        if dist > HIS_HBOND_CUTOFF_A or dist < 1e-6:
+            continue
+        # (a) in-plane: reject partners stacked over the ring face
+        out_of_plane = abs(dx * normal[0] + dy * normal[1] + dz * normal[2])
+        if out_of_plane > HIS_RING_PLANE_TOL_A:
+            continue
+        # (b) outward: reject partners pointing into the ring
+        cx, cy, cz = centroid[0] - nd_xyz[0], centroid[1] - nd_xyz[1], centroid[2] - nd_xyz[2]
+        cnorm = (cx * cx + cy * cy + cz * cz) ** 0.5
+        if cnorm < 1e-6:
+            continue
+        cos = (dx * cx + dy * cy + dz * cz) / (dist * cnorm)
+        if cos >= HIS_RING_ANGLE_COS:
+            continue
+        out.append((dist, label))
+    return sorted(out)
+
+
+def _infer_his_states(
+    records: list[_PdbRecord],
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Infer HID/HIE/HIP for every plain ``HIS`` from its local hydrogen-bond network.
+
+    Rule (deterministic, auditable; plan v2 P0a-1 "按氢键网络自动推断"):
+
+    * ``ND1`` has an acceptor within :data:`HIS_HBOND_CUTOFF_A` on the outward side ->
+      ND1 is protonated; the same test is applied to ``NE2``.
+    * exactly one of the two nitrogens engaged -> that nitrogen carries the hydrogen
+      (ND1 -> ``HID``, NE2 -> ``HIE``), which is the tautomer meeko would have to guess.
+    * neither engaged -> both nitrogens are bare, i.e. ``HIE`` is the conventional default
+      but the evidence is *absent*, so the residue is reported as unresolved and the
+      caller is told the meeko default applies.
+    * both engaged -> the ring is doubly protonated (``HIP``) only if both partners are
+      genuinely close; because a single acceptor bridging both nitrogens is far more
+      common, this case is reported as unresolved rather than guessed as HIP.
+    * ``HIP`` is never inferred.  A charged histidine needs an explicit salt bridge that
+      distance alone cannot establish, so it stays a ``--his-states`` decision.
+
+    Residues already carrying an explicit state name (``HID``/``HIE``/``HIP``/Amber
+    variants) and residues with an incomplete imidazole ring are skipped -- their state is
+    already decided or undecidable, and guessing would defeat the purpose.
+
+    Returns ``(assignments, evidence, unresolved)``: ``assignments`` maps ``"A:94"`` to a
+    template name, ``evidence`` is one human-readable line per histidine (resolved or not)
+    and ``unresolved`` lists the labels (``"HIS A 94"``) the geometry could not decide, so
+    the caller can name exactly those in its warning instead of every histidine.
+    """
+    # Collect heavy-atom coordinates of every residue once.
+    coords: dict[tuple[str, str, str, str], dict[str, tuple[float, float, float]]] = defaultdict(
+        dict
+    )
+    for r in records:
+        if r.record != "ATOM" or r.is_hydrogen:
+            continue
+        coords[r.key][r.name] = (r.x, r.y, r.z)
+
+    # Candidate acceptors: backbone/side-chain O and S of protein residues only.
+    acceptors: list[tuple[str, tuple[float, float, float]]] = []
+    for (resname, chain, resseq, icode), atoms in coords.items():
+        for name, xyz in atoms.items():
+            element = name.lstrip("0123456789")[:1].upper()
+            if element in _HIS_ACCEPTOR_ELEMENTS:
+                acceptors.append((f"{resname} {chain} {resseq}{icode} {name}", xyz))
+
+    assignments: dict[str, str] = {}
+    evidence: list[str] = []
+    unresolved: list[str] = []
+    for (resname, chain, resseq, icode), atoms in sorted(coords.items()):
+        if resname not in _HIS_RESNAMES:
+            continue
+        # A blank PDB chain column is stored as "_" by _PdbRecord; meeko spells it "".
+        res_id = f"{'' if chain == '_' else chain}:{resseq}{icode}"
+        label = f"{resname} {chain} {resseq}{icode}"
+        if resname in _HIS_EXPLICIT:
+            evidence.append(
+                f"histidine inference: {label} keeps its explicit input state {resname}"
+            )
+            continue
+        if "ND1" not in atoms or "NE2" not in atoms:
+            unresolved.append(label)
+            evidence.append(
+                f"histidine inference: {label} UNRESOLVED (incomplete imidazole ring: "
+                f"{'ND1' if 'ND1' not in atoms else 'NE2'} missing) -> left to meeko default"
+            )
+            continue
+        ring = _his_ring_plane(atoms)
+        if ring is None:
+            unresolved.append(label)
+            evidence.append(
+                f"histidine inference: {label} UNRESOLVED (ring atoms missing) -> left to meeko default"
+            )
+            continue
+
+        nd1 = _his_hbond_partners(atoms["ND1"], ring, acceptors)
+        ne2 = _his_hbond_partners(atoms["NE2"], ring, acceptors)
+        # A partner may only serve one nitrogen; the nearer one claims it.
+        nd1_labels = {lab for _, lab in nd1}
+        ne2 = [(d, lab) for d, lab in ne2 if lab not in nd1_labels]
+
+        def _fmt(partners: list[tuple[float, str]]) -> str:
+            # name the atom, its distance, and the role it plays in this decision
+            return ", ".join(f"{lab} as acceptor {d:.2f} A" for d, lab in partners[:3]) or "none"
+
+        rule = (
+            f"rule: acceptor element in {{O,S}}, cutoff {HIS_HBOND_CUTOFF_A:g} A, "
+            f"outward + in-plane (<= {HIS_RING_PLANE_TOL_A:g} A)"
+        )
+        if nd1 and not ne2:
+            assignments[res_id] = "HID"
+            evidence.append(
+                f"histidine inference: {label} -> HID (ND1 is the donor: {_fmt(nd1)}; "
+                f"NE2: no acceptor) [{rule}]"
+            )
+        elif ne2 and not nd1:
+            assignments[res_id] = "HIE"
+            evidence.append(
+                f"histidine inference: {label} -> HIE (NE2 is the donor: {_fmt(ne2)}; "
+                f"ND1: no acceptor) [{rule}]"
+            )
+        elif nd1 and ne2:
+            unresolved.append(label)
+            evidence.append(
+                f"histidine inference: {label} UNRESOLVED (both nitrogens have acceptors: "
+                f"ND1 [{_fmt(nd1)}], NE2 [{_fmt(ne2)}]) -> left to meeko default; "
+                "HIP is never inferred from distance alone "
+                "(a charged ring needs an explicit salt bridge, not a 3.5 A cutoff)"
+            )
+        else:
+            unresolved.append(label)
+            evidence.append(
+                f"histidine inference: {label} UNRESOLVED (no acceptor within "
+                f"{HIS_HBOND_CUTOFF_A:g} A of ND1 or NE2) -> left to meeko default "
+                "(no geometric evidence; state not guessed)"
+            )
+    return assignments, evidence, unresolved
+
+
+def _his_states_from_assignments(assignments: dict[str, str]) -> str | None:
+    """Render ``{"A:94": "HID", "A:218": "HID", "B:17": "HIE"}`` as meeko's ``-n`` spec."""
+    if not assignments:
+        return None
+    by_template: dict[str, list[str]] = defaultdict(list)
+    for res_id, template in assignments.items():
+        by_template[template].append(res_id)
+    parts: list[str] = []
+    for template in sorted(by_template):
+        # Keep chain information explicit on every residue so a multi-chain receptor can
+        # never be mis-assigned by meeko's "carry the last chain forward" rule.
+        for res_id in sorted(by_template[template]):
+            parts.append(f"{res_id}={template}")
+    return ",".join(parts)
+
+
+def _parse_his_states_spec(spec: str) -> dict[str, str]:
+    """Parse a meeko ``-n`` spec exactly as meeko does, without invoking meeko.
+
+    ``meeko.utils.utils.parse_cmdline_res_assign`` prepends a comma, splits on ``=`` and,
+    for the *i*-th group, takes ``tmp[i].split(",")[1:]`` as the residues and
+    ``tmp[i+1].split(",")[0]`` as the assigned template.  Two consequences matter here:
+
+    * a spec with **no** ``=`` silently yields ``{}`` -- the user's intent vanishes;
+    * a chain id carries forward to later ``resnum`` tokens, but a *new* ``=`` group starts
+      by dropping its first token (which is the previous group's template name).
+
+    Mirroring that algorithm (instead of a naive ``split("=")[:-1]``) is what makes the
+    per-residue form this module emits -- ``"A:121=HID,A:218=HIE"`` -- parse correctly.
+    """
+    if "=" not in spec:
+        return {}
+    nr_assignments = spec.count("=")
+    tmp = ("," + spec).split("=")
+    output: dict[str, str] = {}
+    chain = ""
+    for i in range(nr_assignments):
+        residues = tmp[i].split(",")[1:]
+        assigned_name = tmp[i + 1].split(",")[0]
+        for residue in residues:
+            fields = residue.split(":")
+            if len(fields) == 1:
+                resnum = fields[0]
+            elif len(fields) == 2:
+                chain, resnum = fields
+            else:
+                raise PreparationError(f"--his-states {spec!r}: too many ':' in {residue!r}")
+            if not resnum:
+                raise PreparationError(
+                    f"--his-states {spec!r}: residue {residue!r} has no residue number"
+                )
+            key = f"{chain}:{resnum}"
+            if key in output:
+                raise PreparationError(
+                    f"--his-states {spec!r} assigns residue {key} more than once "
+                    "(meeko raises ValueError on repeated keys)"
+                )
+            output[key] = assigned_name
+    return output
+
+
+def _validate_his_states(spec: str) -> None:
+    """Reject a ``-n`` spec meeko would silently ignore or explode on.
+
+    meeko turns ``"A:94"`` (no ``=``) into ``{}`` -- an empty assignment, i.e. the user's
+    explicit protonation intent is dropped without a word -- and raises ``ValueError`` on a
+    repeated residue.  Since this whole gate exists to stop silent degradation, a malformed
+    spec must fail here instead.  The generated (inferred) spec goes through this same
+    check, so a bug in the inference cannot ship a spec meeko would mangle.
+    """
+    if "=" not in spec:
+        raise PreparationError(
+            f"--his-states {spec!r} has no '=' assignment; meeko would ignore it silently. "
+            'Expected e.g. "A:94,218,364=HIE" (residues=template, chain carried forward)'
+        )
+    if not spec.split("=")[-1].strip():
+        raise PreparationError(f"--his-states {spec!r} ends with an empty template name")
+    # meeko takes the text before the next "=" (or the end) as the template name, so a
+    # malformed "A:94,218=B:364=HIE" silently assigns the *residue spec* "B:364" as a
+    # template.  A real template is a bare residue name (HIE, HID, HIP, CYX, ...).
+    for group in spec.split("=")[1:]:
+        # Each group after an "=" begins with that assignment's template name (everything
+        # before the next comma or "=").
+        name = group.split(",")[0].strip()
+        if not _HIS_TEMPLATE_RE.match(name):
+            raise PreparationError(
+                f"--his-states {spec!r}: {name!r} is not a residue template name "
+                '(expected e.g. HIE/HID/HIP, as in "A:94,218,364=HIE")'
+            )
+    for group in spec.split("=")[:-1]:
+        if group.endswith(",") or ",," in group or group.strip() == "":
+            raise PreparationError(f"--his-states {spec!r} contains an empty residue token")
+    if spec.endswith(","):
+        raise PreparationError(f"--his-states {spec!r} ends with an empty template name")
+    _parse_his_states_spec(spec)
+
+
+def _his_states_chains(spec: str) -> set[str]:
+    """Chains named by a meeko ``-n`` spec; used only for diagnostics, never to rewrite it.
+
+    Parsing only -- a spec meeko would mangle is *not* rejected here (that is
+    :func:`_validate_his_states`'s job), so the two concerns stay separable and the
+    carry-forward behaviour of ``"A:94,218=B:364=HIE"`` stays observable.
+    """
+    chains: set[str] = set()
+    current = ""
+    for group in spec.split("=")[:-1]:
+        for token in group.split(","):
+            token = token.strip()
+            if ":" in token:
+                current = token.split(":", 1)[0]
+            chains.add(current)
+    return chains
+
+
+def _missing_heavy_atoms(records: list[_PdbRecord]) -> list[tuple[str, str, str, int]]:
+    """Return ``(resname, chain, resseq+icode, n_missing)`` for standard residues
+    whose heavy-atom inventory is short of the reference set.
+
+    Only ATOM records of the 20 standard residues are checked; non-standard
+    residues (MSE, modified residues), HETATM groups and hydrogens are ignored.
+    Call after ``_resolve_altlocs`` so a residue is judged on its kept conformer
+    (well-formed altloc groups carry the full inventory per conformer, so
+    resolving first avoids false positives from split side chains).
+    """
+    present: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    for r in records:
+        if r.record != "ATOM" or r.is_hydrogen:
+            continue
+        present[r.key].add(r.name)
+    missing: list[tuple[str, str, str, int]] = []
+    for (resname, chain, resseq, icode), names in present.items():
+        ref = _RESIDUE_HEAVY_ATOMS.get(resname)
+        if ref is None:
+            continue
+        n_missing = len(ref - names)
+        if n_missing:
+            missing.append((resname, chain, f"{resseq}{icode}", n_missing))
+    return sorted(missing, key=lambda m: (m[1], m[2], m[0]))
+
+
+def _count_pdbqt_polar_h(pdbqt_path: Path) -> int:
+    """Count polar hydrogens (atom type ``HD``, PDBQT cols 78-79) in a receptor PDBQT."""
+    n = 0
+    with pdbqt_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(("ATOM", "HETATM")) and line[77:79].strip() == "HD":
+                n += 1
+    return n
 
 
 def _short_id() -> str:
@@ -142,7 +695,13 @@ def _regroup_residues(pdb_text: str) -> str:
     return "\n".join(body + atoms + ["END", ""])
 
 
-def _meeko_receptor_argv(addh_pdb: Path, out_pdbqt: Path, flex_spec: str | None) -> list[str]:
+def _meeko_receptor_argv(
+    addh_pdb: Path,
+    out_pdbqt: Path,
+    flex_spec: str | None,
+    his_states: str | None = None,
+    allow_bad_res: bool = False,
+) -> list[str]:
     base = out_pdbqt.with_suffix("")
     argv = [
         "mk_prepare_receptor",
@@ -150,6 +709,14 @@ def _meeko_receptor_argv(addh_pdb: Path, out_pdbqt: Path, flex_spec: str | None)
         str(addh_pdb),
         "-o",
         str(base),
+    ]
+    # ``-p`` is nargs="*" in meeko, so every option that carries its own value must
+    # precede it or the value would be swallowed as a -p filename.
+    if his_states:
+        argv += ["-n", his_states]
+    if allow_bad_res:
+        argv += ["-x"]
+    argv += [
         "-p",
         "--forgive_extra_bonds",
     ]
@@ -164,7 +731,11 @@ def _meeko_expected_output(out_pdbqt: Path, flex_spec: str | None) -> Path:
 
 
 def _run_meeko_receptor_inproc(
-    addh_pdb: Path, out_pdbqt: Path, flex_spec: str | None = None
+    addh_pdb: Path,
+    out_pdbqt: Path,
+    flex_spec: str | None = None,
+    his_states: str | None = None,
+    allow_bad_res: bool = False,
 ) -> Path | None:
     """Run mk_prepare_receptor in-process.
 
@@ -178,7 +749,7 @@ def _run_meeko_receptor_inproc(
     except Exception as exc:
         raise PreparationError(f"meeko CLI unavailable in this build: {exc}") from exc
 
-    argv = _meeko_receptor_argv(addh_pdb, out_pdbqt, flex_spec)
+    argv = _meeko_receptor_argv(addh_pdb, out_pdbqt, flex_spec, his_states, allow_bad_res)
     stdout = io.StringIO()
     stderr = io.StringIO()
     with _MEEKO_LOCK:
@@ -207,7 +778,11 @@ def _run_meeko_receptor_inproc(
 
 
 def _run_meeko_receptor_subprocess(
-    addh_pdb: Path, out_pdbqt: Path, flex_spec: str | None = None
+    addh_pdb: Path,
+    out_pdbqt: Path,
+    flex_spec: str | None = None,
+    his_states: str | None = None,
+    allow_bad_res: bool = False,
 ) -> Path | None:
     """Legacy/dev fallback: run the meeko console script in a subprocess."""
     exe = Path(sys.executable).parent / "Scripts" / "mk_prepare_receptor.exe"
@@ -215,7 +790,12 @@ def _run_meeko_receptor_subprocess(
         [str(exe)] if exe.is_file() else [sys.executable, "-m", "meeko.cli.mk_prepare_receptor"]
     )
     base = out_pdbqt.with_suffix("")
-    cmd += ["--read_pdb", str(addh_pdb), "-o", str(base), "-p", "--forgive_extra_bonds"]
+    cmd += ["--read_pdb", str(addh_pdb), "-o", str(base)]
+    if his_states:
+        cmd += ["-n", his_states]
+    if allow_bad_res:
+        cmd += ["-x"]
+    cmd += ["-p", "--forgive_extra_bonds"]
     if flex_spec:
         cmd += ["-f", flex_spec, "-j"]
     try:
@@ -239,16 +819,22 @@ def _run_meeko_receptor_subprocess(
 
 
 def _run_meeko_receptor(
-    addh_pdb: Path, out_pdbqt: Path, flex_spec: str | None = None
+    addh_pdb: Path,
+    out_pdbqt: Path,
+    flex_spec: str | None = None,
+    his_states: str | None = None,
+    allow_bad_res: bool = False,
 ) -> Path | None:
     """Run meeko receptor preparation, preferring the frozen-safe in-process route."""
     try:
-        return _run_meeko_receptor_inproc(addh_pdb, out_pdbqt, flex_spec)
+        return _run_meeko_receptor_inproc(addh_pdb, out_pdbqt, flex_spec, his_states, allow_bad_res)
     except PreparationError as exc:
         if getattr(sys, "frozen", False):
             raise
         log.warning("in-process meeko receptor preparation failed, trying CLI: %s", exc)
-        return _run_meeko_receptor_subprocess(addh_pdb, out_pdbqt, flex_spec)
+        return _run_meeko_receptor_subprocess(
+            addh_pdb, out_pdbqt, flex_spec, his_states, allow_bad_res
+        )
 
 
 _PDBQT_BRANCH_RE = re.compile(r"^(ROOT|ENDROOT|BRANCH|ENDBRANCH|TORSDOF|REMARK)\s*")
@@ -304,12 +890,46 @@ def restore_cocrystal_bond_orders(sdf_path: Path, smiles: str) -> tuple[Path, st
         return sdf_path, f"补全共晶键级失败: {exc}"
 
 
-def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedReceptor:
-    """Prepare an uploaded PDB receptor: clean, protonate, write PDBQT."""
+def prepare_receptor(
+    content: bytes,
+    filename: str,
+    out_dir: Path,
+    *,
+    box: Box | None = None,
+    his_states: str | None = None,
+    allow_bad_res: bool = False,
+    strict_receptor: bool = True,
+    chain: str | None = None,
+) -> PreparedReceptor:
+    """Prepare an uploaded PDB receptor: clean, protonate, write PDBQT.
+
+    Correctness contract (optimization plan v2 §三):
+
+    * ``chain`` restricts parsing to one chain *before* altloc resolution, co-crystal
+      extraction and meeko, so protein and co-crystal ligands come from the same chain;
+      an unknown chain raises ``PreparationError`` (available chains listed).
+    * altloc disambiguation is always performed and reported in ``warnings``.
+    * ``his_states`` (e.g. ``"A:94,218,364=HIE"``) is forwarded to meeko ``-n``;
+      when omitted no state is guessed here -- meeko's template matching decides and
+      a warning names the histidines it will decide for.
+    * incomplete side chains: without ``box`` only a warning is emitted and ``-x`` is
+      *not* enabled; with ``box`` and every incomplete residue >10 A from the box
+      centre ``-x`` is enabled automatically (warning); an incomplete residue inside
+      that shell raises ``PreparationError`` unless ``allow_bad_res`` downgrades it.
+    * the output PDBQT must contain polar hydrogens: ``HD == 0`` raises
+      ``PreparationError`` when ``strict_receptor`` (default), otherwise warns.
+    * ``strict_receptor`` also forbids the Meeko->OpenBabel fallback: a meeko failure
+      raises instead of degrading.  Only ``strict_receptor=False`` may fall back, and
+      that path is then still subject to the post-hoc ``HD == 0`` gate.
+    * the OpenBabel fallback is fed the *protonated* ``receptor_addH.pdb``; if that
+      file does not exist the fallback refuses instead of emitting an H-free PDBQT.
+    """
     if filename.lower().endswith((".cif", ".mmcif")):
         raise PreparationError("mmCIF input is not supported yet; please convert to PDB")
     if not filename.lower().endswith(".pdb"):
         raise PreparationError(f"unsupported receptor file type: {Path(filename).suffix}")
+    if his_states is not None and not his_states.strip():
+        his_states = None
 
     warnings: list[str] = []
     receptor_id = _short_id()
@@ -325,6 +945,15 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
     if not any(r.record == "ATOM" for r in records):
         raise PreparationError("no ATOM records found in receptor PDB")
 
+    # Chain selection is a parsing-time filter: everything downstream (altloc,
+    # co-crystals, the written PDBs, meeko) sees only the requested chain.
+    records, chain_warnings = _select_chain(records, chain)
+    warnings.extend(chain_warnings)
+
+    # Alternate conformers must be resolved before anything downstream (cocrystal
+    # centroids, protein PDB, meeko) sees the coordinates.
+    records, altloc_warnings = _resolve_altlocs(records)
+    warnings.extend(altloc_warnings)
     chains = sorted({r.chain for r in records if r.record == "ATOM"})
 
     het_groups: dict[tuple[str, str, str, str], list[_PdbRecord]] = defaultdict(list)
@@ -333,7 +962,7 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
             het_groups[r.key].append(r)
 
     cocrystals: list[CocrystalLigand] = []
-    for (resname, chain, _, _), group in sorted(het_groups.items()):
+    for (resname, het_chain, _, _), group in sorted(het_groups.items()):
         if resname in _EXCLUDE:
             continue
         heavy = [r for r in group if not r.is_hydrogen]
@@ -343,7 +972,7 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
         cocrystals.append(
             CocrystalLigand(
                 resname=resname,
-                chain=chain,
+                chain=het_chain,
                 n_atoms=n,
                 center=(
                     round(sum(r.x for r in heavy) / n, 3),
@@ -357,13 +986,13 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
     # the sidecar cocrystals.json keeps the mapping (model stays unchanged).
     # Chem 由模块顶部 isort: off 段导入（rdkit 必须先于 openbabel 加载），此处不要重复局部导入。
     cocrystal_meta: list[dict] = []
-    for (resname, chain, _, _), group in sorted(het_groups.items()):
+    for (resname, het_chain, _, _), group in sorted(het_groups.items()):
         if resname in _EXCLUDE:
             continue
         heavy = [r for r in group if not r.is_hydrogen]
         if len(heavy) < 5:
             continue
-        sdf_name = f"cocrystal_{resname}_{chain}.sdf"
+        sdf_name = f"cocrystal_{resname}_{het_chain}.sdf"
         sdf_path = rec_dir / sdf_name
         block = "\n".join(r.line for r in group) + "\nEND\n"
         mol = _Chem.MolFromPDBBlock(block, sanitize=False, removeHs=False)
@@ -382,7 +1011,7 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
                 cocrystal_meta.append(
                     {
                         "resname": resname,
-                        "chain": chain,
+                        "chain": het_chain,
                         "sdf_path": str(sdf_path),
                         "bond_orders": "unknown",
                         "chemistry_reliable": False,
@@ -394,16 +1023,16 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
                     }
                 )
                 warnings.append(
-                    f"共晶配体 {resname}:{chain} 的 SDF 不含键级（PDB 限制），"
+                    f"共晶配体 {resname}:{het_chain} 的 SDF 不含键级（PDB 限制），"
                     "仅可用于几何定位；用于身份/立体化学判定请提供 CCD SMILES"
                 )
                 LEDGER.record(
                     "COCRYSTAL_BOND_ORDERS",
-                    f"{resname}:{chain} 的 SDF 无键级，化学身份不可靠",
+                    f"{resname}:{het_chain} 的 SDF 无键级，化学身份不可靠",
                     origin="prep.receptor.prepare_receptor",
                 )
         except Exception as exc:  # 降级兜底
-            warnings.append(f"共晶配体 {resname}:{chain} SDF 抽取失败: {exc}")
+            warnings.append(f"共晶配体 {resname}:{het_chain} SDF 抽取失败: {exc}")
             sdf_path.unlink(missing_ok=True)
     (rec_dir / "cocrystals.json").write_text(
         json.dumps(cocrystal_meta, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -423,6 +1052,7 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
         _add_hydrogens(clean_path, addh_path)
     except PreparationError as exc:
         warnings.append(f"protonation skipped: {exc}")
+        addh_path.unlink(missing_ok=True)
     # Docking needs a free binding pocket, so the rigid receptor PDBQT is built
     # from protein (ATOM) records only. meeko assigns charges/protonation from
     # its own residue templates; feeding it the no-hydrogen file avoids the
@@ -431,12 +1061,204 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
     with protein_path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(r.line for r in records if r.record == "ATOM"))
         fh.write("\nEND\n")
+
+    # --- incomplete side chains: graded handling (plan v2 P0a-1 / §三) ---------
+    missing = _missing_heavy_atoms(records)
+    use_x = False
+    if missing:
+        n_res = len(missing)
+        sample = ", ".join(f"{res} {ch}{seq}(-{n})" for res, ch, seq, n in missing[:5])
+        if len(missing) > 5:
+            sample += f", ... (+{len(missing) - 5} more)"
+        if box is None:
+            if allow_bad_res:
+                # plan v2 P0a-1: without a box the *default* is warning-only, but an explicit
+                # allow_bad_res is exactly the "I accept the risk" switch that enables -x.
+                use_x = True
+                warnings.append(
+                    f"incomplete side chains: {n_res} residue(s) lack heavy atoms [{sample}]; "
+                    "allow_bad_res=True without a docking box -> meeko -x enabled, so meeko "
+                    "will DELETE residues that match no template (box membership unknown)"
+                )
+                LEDGER.record(
+                    "RECEPTOR_INCOMPLETE_SIDECHAIN",
+                    f"{n_res} residue(s) with missing heavy atoms, -x enabled (allow_bad_res, no box)",
+                    origin="prep.receptor.prepare_receptor",
+                )
+            else:
+                warnings.append(
+                    f"incomplete side chains: {n_res} residue(s) lack heavy atoms [{sample}]; "
+                    "no docking box given so meeko -x was NOT enabled "
+                    "(pass box= to auto-allow, or allow_bad_res=True)"
+                )
+                LEDGER.record(
+                    "RECEPTOR_INCOMPLETE_SIDECHAIN",
+                    f"{n_res} residue(s) with missing heavy atoms, -x not enabled (no box)",
+                    origin="prep.receptor.prepare_receptor",
+                )
+        else:
+            inside, outside = _split_missing_by_box(missing, records, box)
+            if inside and not allow_bad_res:
+                detail = ", ".join(f"{res} {ch}{seq}(-{n})" for res, ch, seq, n in inside[:5])
+                raise PreparationError(
+                    "incomplete side chains inside the docking box (>10 A rule): "
+                    f"{detail} -- rebuild/repair the structure or pass allow_bad_res=True "
+                    "to let meeko delete them (-x)"
+                )
+            use_x = True
+            if inside:
+                warnings.append(
+                    "incomplete side chains inside the docking box: "
+                    f"{', '.join(f'{res} {ch}{seq}(-{n})' for res, ch, seq, n in inside)}; "
+                    "allow_bad_res=True -> meeko -x will DELETE these residues near the pocket"
+                )
+                LEDGER.record(
+                    "RECEPTOR_BAD_RES_IN_BOX",
+                    f"{len(inside)} incomplete residue(s) inside box deleted via -x (allow_bad_res)",
+                    origin="prep.receptor.prepare_receptor",
+                )
+            if outside:
+                warnings.append(
+                    f"incomplete side chains >{BAD_RES_BOX_SHELL_A:g} A outside the box centre: "
+                    f"{', '.join(f'{res} {ch}{seq}(-{n})' for res, ch, seq, n in outside)}; "
+                    "meeko -x enabled to delete them"
+                )
+    elif allow_bad_res:
+        use_x = True
+        warnings.append(
+            "allow_bad_res=True: meeko -x enabled although no incomplete residue was detected"
+        )
+
+    his_source: str | None = None
+    if his_states:
+        # A spec naming a chain that chain selection removed (or that never existed) would
+        # make meeko fail on "Residue IDs in set_template not found"; in non-strict mode
+        # that failure would then be absorbed by the OpenBabel fallback, i.e. the user's
+        # explicit protonation intent would be silently dropped.  Refuse instead.
+        _validate_his_states(his_states)
+        # A PDB with a blank chain column is stored as "_" internally but spelled "" in a
+        # meeko spec, so both sides are normalised before comparing.
+        known_chains = {"" if c == "_" else c for c in chains}
+        unknown = sorted(_his_states_chains(his_states) - known_chains)
+        if unknown:
+            shown = ", ".join(repr(c) if c == "" else c for c in unknown)
+            raise PreparationError(
+                f"--his-states references chain(s) {shown} not present in the receptor "
+                f"(chains: {', '.join(chains) or 'none'})"
+                + (f" after --chain {chain}" if chain else "")
+            )
+        warnings.append(
+            f"histidine protonation: explicit template(s) {his_states} forwarded to meeko -n "
+            "(automatic inference is skipped: an explicit spec always wins)"
+        )
+        his_inference: dict[str, str] = {}
+        his_evidence: list[str] = []
+        his_unresolved: list[str] = []
+        his_source = "explicit"
+    else:
+        # plan v2 P0a-1: infer the tautomer from the local hydrogen-bond network instead of
+        # leaving every histidine to meeko's guess -- but only where the geometry actually
+        # decides it, and always say which residues stayed unresolved.
+        his_inference, his_evidence, his_unresolved = _infer_his_states(records)
+        inferred_spec = _his_states_from_assignments(his_inference)
+        if inferred_spec:
+            # The heuristic emits the spec, so it must satisfy exactly the same contract as a
+            # user-supplied one (no empty tokens, no duplicate residues, a real "=" group).
+            # A failure here is a bug in this module, not user input, hence the bare assert
+            # plus the explicit raise below so a -O build cannot ship a malformed spec.
+            try:
+                _validate_his_states(inferred_spec)
+            except PreparationError as exc:  # pragma: no cover - defensive
+                raise PreparationError(
+                    f"internal error: inferred --his-states spec {inferred_spec!r} is malformed: {exc}"
+                ) from exc
+            his_states = inferred_spec
+            his_source = "inferred"
+            warnings.append(
+                f"histidine protonation: inferred {len(his_inference)} state(s) from the local "
+                f"hydrogen-bond network ({HIS_HBOND_CUTOFF_A:g} A, outward-side rule) and "
+                f"forwarded to meeko -n: {inferred_spec}"
+            )
+        his_res = _histidine_residues(records)
+        if his_res:
+            # Only residues the inference could NOT decide are named as "left to meeko";
+            # listing every histidine would read as if none of them had been resolved.
+            if his_unresolved:
+                shown = ", ".join(his_unresolved[:8]) + (
+                    f", ... (+{len(his_unresolved) - 8} more)" if len(his_unresolved) > 8 else ""
+                )
+                warnings.append(
+                    f"histidine protonation: {len(his_unresolved)} of {len(his_res)} histidine(s) "
+                    f"left to meeko default template matching (evidence insufficient, NOT guessed) "
+                    f"[{shown}] -- pass --his-states for explicit control "
+                    "(e.g. --his-states A:94,218,364=HIE)"
+                )
+            else:
+                shown = ", ".join(his_res[:8]) + (
+                    f", ... (+{len(his_res) - 8} more)" if len(his_res) > 8 else ""
+                )
+                warnings.append(
+                    f"histidine protonation: all {len(his_res)} histidine(s) resolved by "
+                    f"inference [{shown}]"
+                )
+        else:
+            warnings.append(
+                "histidine protonation: no histidine residue present; meeko default applies "
+                "(specify --his-states for explicit control)"
+            )
+        warnings.extend(his_evidence)
+
     try:
-        _run_meeko_receptor(protein_path, pdbqt_path)
+        _run_meeko_receptor(protein_path, pdbqt_path, his_states=his_states, allow_bad_res=use_x)
     except PreparationError as exc:
+        if strict_receptor:
+            # plan v2 §三: strict mode makes the Meeko->OpenBabel fallback a blocker, not a
+            # warning.  Degrading here is how an H-free receptor used to reach docking.
+            LEDGER.record(
+                "RECEPTOR_OBABEL_FALLBACK",
+                f"meeko failed; fallback blocked (strict_receptor): {exc}",
+                origin="prep.receptor.prepare_receptor",
+            )
+            raise PreparationError(
+                "meeko receptor preparation failed and strict_receptor is on: the OpenBabel "
+                f"fallback is disabled. Fix the structure or pass --no-strict-receptor "
+                f"to allow the fallback (still subject to the HD gate): {exc}"
+            ) from exc
         log.warning("meeko receptor route failed, falling back to OpenBabel: %s", exc)
         warnings.append(f"meeko receptor preparation failed, used OpenBabel fallback: {exc}")
-        _obabel_pdb_to_pdbqt(protein_path, pdbqt_path)
+        LEDGER.record(
+            "RECEPTOR_OBABEL_FALLBACK",
+            f"meeko failed, OpenBabel fallback used (strict_receptor=False): {exc}",
+            origin="prep.receptor.prepare_receptor",
+        )
+        # Never feed the H-stripped protein PDB to OpenBabel: that path is what produced
+        # the silent HD=0 receptors in the MKK4 run.  The protonated addH file is required.
+        if not addh_path.is_file():
+            raise PreparationError(
+                "meeko receptor preparation failed and the protonated PDB "
+                f"({addh_path.name}) is unavailable; refusing to build an H-free PDBQT: {exc}"
+            ) from exc
+        _obabel_pdb_to_pdbqt(addh_path, pdbqt_path)
+
+    # --- post-hoc HD gate (plan v2 §三: HD=0 -> block by default) --------------
+    n_hd = _count_pdbqt_polar_h(pdbqt_path)
+    if n_hd == 0:
+        if strict_receptor:
+            LEDGER.record(
+                "RECEPTOR_HD_ZERO",
+                f"receptor PDBQT has 0 polar hydrogens; blocked (strict_receptor): {pdbqt_path}",
+                origin="prep.receptor.prepare_receptor",
+            )
+            raise PreparationError("receptor.pdbqt has 0 polar hydrogens (HD)")
+        warnings.append(
+            f"strict_receptor=False: receptor.pdbqt has 0 polar hydrogens (HD) [{pdbqt_path}] "
+            "-- continuing with an H-free receptor"
+        )
+        LEDGER.record(
+            "RECEPTOR_HD_ZERO",
+            f"receptor PDBQT has 0 polar hydrogens; accepted (--no-strict-receptor): {pdbqt_path}",
+            origin="prep.receptor.prepare_receptor",
+        )
 
     return PreparedReceptor(
         id=receptor_id,
@@ -445,7 +1267,51 @@ def prepare_receptor(content: bytes, filename: str, out_dir: Path) -> PreparedRe
         chains=chains,
         cocrystal_ligands=cocrystals,
         warnings=warnings,
+        his_states=his_states,
+        altloc_resolved=_altloc_resolved_summary(altloc_warnings),
+        n_polar_h=n_hd,
+        chain_selected=chain.strip() if chain else None,
+        his_states_source=his_source,
     )
+
+
+def _altloc_resolved_summary(altloc_warnings: list[str]) -> list[str]:
+    """Turn ``altloc resolved: GLU A 352 kept B (occ 0.55), dropped A (9 atoms)`` into ``GLU:A:352=B``."""
+    out: list[str] = []
+    for w in altloc_warnings:
+        parts = w.split()
+        if len(parts) >= 6 and parts[0] == "altloc" and parts[1] == "resolved:":
+            resname, chain, resseq, kept = parts[2], parts[3], parts[4], parts[6]
+            out.append(f"{resname}:{chain}:{resseq}={kept}")
+    return out
+
+
+def _split_missing_by_box(
+    missing: list[tuple[str, str, str, int]],
+    records: list[_PdbRecord],
+    box: Box,
+) -> tuple[list[tuple[str, str, str, int]], list[tuple[str, str, str, int]]]:
+    """Split incomplete residues into (inside, outside) of the 10 A shell around ``box.center``.
+
+    Distance is the minimum over the residue's own present heavy atoms, so a side
+    chain whose CA sits at the box edge counts as inside.
+    """
+    cx, cy, cz = box.center
+    coords: dict[tuple[str, str, str, str], list[tuple[float, float, float]]] = defaultdict(list)
+    for r in records:
+        if r.record == "ATOM" and not r.is_hydrogen:
+            coords[r.key].append((r.x, r.y, r.z))
+    inside: list[tuple[str, str, str, int]] = []
+    outside: list[tuple[str, str, str, int]] = []
+    for resname, chain, seq, n in missing:
+        icode = seq[-1] if seq and seq[-1].isalpha() else ""
+        resseq = seq[: -len(icode)] if icode else seq
+        pts = coords.get((resname, chain, resseq, icode), [])
+        dmin = min(
+            (((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2) ** 0.5 for x, y, z in pts), default=0.0
+        )
+        (inside if dmin <= BAD_RES_BOX_SHELL_A else outside).append((resname, chain, seq, n))
+    return inside, outside
 
 
 _RES_SPEC_RE = re.compile(r"^([A-Za-z0-9_]):(\d+[A-Za-z]?)$")
@@ -531,21 +1397,46 @@ def prepare_flex_variant(
     # keep the uploaded structure traceable: link the base original
     shutil.copy2(base.original_path, var_dir / "original.pdb")
     out_base = var_dir / "receptor"
-    _run_meeko_receptor(protein_path, out_base.with_suffix(".pdbqt"), flex_spec=",".join(specs))
+    # Carry the base receptor's explicit histidine templates into the variant: without -n
+    # meeko would re-assign every histidine from scratch, so a variant of a receptor that
+    # was prepared as HIE could silently come out with a different protonation state.
+    _run_meeko_receptor(
+        protein_path,
+        out_base.with_suffix(".pdbqt"),
+        flex_spec=",".join(specs),
+        his_states=base.his_states,
+    )
     rigid_pdbqt = var_dir / "receptor_rigid.pdbqt"
     flex_pdbqt = var_dir / "receptor_flex.pdbqt"
     json_path = var_dir / "receptor.json"
     if not rigid_pdbqt.is_file() or not flex_pdbqt.is_file():
         raise PreparationError("meeko 柔性变体输出不完整（缺少 rigid/flex PDBQT）。")
     _copy_receptor_context(base_dir, var_dir)
+    n_hd = _count_pdbqt_polar_h(rigid_pdbqt)
+    variant_warnings: list[str] = []
+    if base.his_states:
+        variant_warnings.append(
+            f"histidine protonation: inherited {base.his_states} from parent receptor {base.id}"
+        )
+    if n_hd == 0:
+        # Same post-hoc gate as prepare_receptor: a flex variant must not be the way an
+        # H-free rigid PDBQT slips back into docking.
+        raise PreparationError(
+            f"柔性变体 {variant_id} 的 receptor_rigid.pdbqt 无极性氢 (HD=0)；"
+            "请检查基础受体或改用 prepare_receptor 重建"
+        )
     return PreparedReceptor(
         id=variant_id,
         pdbqt_path=str(rigid_pdbqt),
         original_path=str(var_dir / "original.pdb"),
         chains=list(base.chains),
         cocrystal_ligands=list(base.cocrystal_ligands),
+        warnings=variant_warnings,
         flex_residues=specs,
         flex_pdbqt_path=str(flex_pdbqt),
         receptor_json_path=str(json_path) if json_path.is_file() else None,
         parent_id=base.id,
+        his_states=base.his_states,
+        n_polar_h=n_hd,
+        chain_selected=base.chain_selected,
     )

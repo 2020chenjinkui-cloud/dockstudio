@@ -163,7 +163,14 @@ def run_dock_interactive(demo: bool = False) -> int:
             run_dir,
         )
         # Export poses to SDF（副作用写盘即可，返回值不参与后续计算）
-        export_poses(run_dir / "out.pdbqt", run_dir)
+        # P0b-6: pass the ligand template so G0/CG0 poses are rebuilt and the
+        # delivered SDF carries the template's ring-closing bond (gate sees it).
+        export_poses(
+            run_dir / "out.pdbqt",
+            run_dir,
+            reference_smiles=getattr(ligand, "smiles", None),
+            reference_pose_path=getattr(ligand, "pdbqt_path", None),
+        )
     elapsed = time.time() - t0
 
     console.print(

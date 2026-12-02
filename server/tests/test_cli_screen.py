@@ -273,6 +273,35 @@ class TestCliRunnerArchitectureAndInteractiveWizard:
         assert "--non-interactive" in output
         assert "--demo" in output or "-d" in output
 
+    def test_screen_p0a2_funnel_and_report_all_options(self, runner: CliRunner):
+        """P0a-2: the funnel knobs and the full-library export switch are real CLI options.
+
+        ``--report-all/--no-report-all``, ``--no-tiered-funnel``, ``--tier1-max`` and
+        ``--tier2-max`` must be declared on ``screen_cli`` (they replace the former
+        hard-coded ``enable_tiered_funnel=True`` / 1000 / 100 in both code paths),
+        appear in ``--help``, and have the documented defaults.
+        """
+        param_names = {p.name for p in screen_cli.params}
+        for required in ("report_all", "tier1_max", "tier2_max", "no_tiered_funnel"):
+            assert required in param_names, f"screen_cli is missing option {required!r}"
+        by_name = {p.name: p for p in screen_cli.params}
+        assert by_name["report_all"].default is True
+        assert by_name["no_tiered_funnel"].default is False
+        assert by_name["no_tiered_funnel"].is_flag is True
+        assert by_name["tier1_max"].default == 1000
+        assert by_name["tier2_max"].default == 100
+
+        result = runner.invoke(screen_cli, ["--help"])
+        assert result.exit_code == 0
+        for flag in (
+            "--report-all",
+            "--no-report-all",
+            "--no-tiered-funnel",
+            "--tier1-max",
+            "--tier2-max",
+        ):
+            assert flag in result.output, f"--help does not list {flag}"
+
     def test_interactive_wizard_input_stream(
         self,
         runner: CliRunner,
@@ -541,10 +570,248 @@ class TestNonInteractiveFlagExecution:
         assert res_no_lib.exit_code != 0
         assert "library" in res_no_lib.output.lower() or "化合物库" in res_no_lib.output
 
+    def test_report_all_exports_full_library_and_funnel_knobs(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        mock_engine_setup: MockFunnelEngine,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """P0a-2: ``full_library_scores.csv`` carries every docked ligand even when the
+        funnel trims the delivery set, and ``--tier1-max``/``--tier2-max`` are honoured.
+
+        Library = 5 SMILES + 1 TCM aglycone (Baicalin_aglycone) = 6 docked ligands.
+        Default ratios (0.15 / 0.02) would keep only 1 of 6; the full table must
+        still list all 6 with one row each and a correct ``Status`` column.
+        """
+        import logging
+
+        pdb_path, _ = mock_receptor
+        out_dir = tmp_path / "out_report_all"
+
+        # --tier1-ratio 1.0 with a --tier1-max below the candidate count must warn.
+        caplog.set_level(logging.WARNING, logger="dockstudio.core.screen_runner")
+        args = [
+            "--non-interactive",
+            "--receptor",
+            str(pdb_path),
+            "--library",
+            str(mock_tcm_library),
+            "--box-center",
+            "10.0,10.0,10.0",
+            "--tier1-ratio",
+            "1.0",
+            "--tier1-max",
+            "2",
+            "--tier2-ratio",
+            "1.0",
+            "--tier2-max",
+            "1",
+            "--no-gnina-rescore",
+            "--out",
+            str(out_dir),
+        ]
+        result = runner.invoke(screen_cli, args)
+        assert result.exit_code == 0, f"Failed: {result.output}"
+
+        full_csv = out_dir / "full_library_scores.csv"
+        assert full_csv.is_file(), "full_library_scores.csv must be exported by default"
+        # utf-8-sig: the table starts with a BOM so Excel reads it as UTF-8 (P0a-2).
+        with open(full_csv, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+            assert tuple(reader.fieldnames or ()) == (
+                "Ligand_ID",
+                "Name",
+                "Derivative_Type",
+                "Parent_ID",
+                "Parent_IDs",
+                "Tier1_Affinity",
+                "Tier2_Affinity_Mean",
+                "Tier2_Affinity_Std",
+                "Tier2_RMSD_Seed",
+                "Tier2_Converged",
+                "Reached_Tier3",
+                "Status",
+            )
+        # 5 SMILES + Baicalin_aglycone -> one row per docked ligand.  Ligand ids are
+        # hash-based (prep.library), so assert on the human-readable Name / metadata.
+        assert len(rows) == 6, [r["Ligand_ID"] for r in rows]
+        assert len({r["Ligand_ID"] for r in rows}) == 6
+        assert {r["Name"] for r in rows} == {
+            "Baicalin",
+            "Baicalin_aglycone",
+            "Quercetin",
+            "Curcumin",
+            "Ibuprofen",
+            "Aspirin",
+        }
+        # Rows match the checkpoint's tier-1 record count exactly (same id set)
+        with open(out_dir / "checkpoint.jsonl", "r", encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        t1_ids = {rec["ligand_id"] for rec in records if rec.get("tier", 1) == 1}
+        assert len(rows) == len(t1_ids) == 6
+        assert {r["Ligand_ID"] for r in rows} == t1_ids
+        # Status column: tier3 survivors vs tier1_only; nobody failed in this mock
+        statuses = [r["Status"] for r in rows]
+        assert all(s in {"tier1_only", "tier2", "tier3"} for s in statuses), statuses
+        assert statuses.count("tier3") == 1, statuses  # --tier2-max 1
+        assert statuses.count("tier2") == 1, statuses  # entered tier 2, cut by --tier2-max
+        assert statuses.count("tier1_only") == 4, statuses  # --tier1-max 2 -> 2 reach tier2
+        # Aglycone derivative metadata flows through (id is hash-based; parent id matches the row)
+        agly = next(r for r in rows if r["Name"] == "Baicalin_aglycone")
+        assert agly["Derivative_Type"] == "aglycone"
+        assert agly["Parent_ID"] in {r["Ligand_ID"] for r in rows}
+        parent_row = next(r for r in rows if r["Ligand_ID"] == agly["Parent_ID"])
+        assert parent_row["Name"] == "Baicalin"
+        # Numeric cells are NOT mangled by _csv_safe (negative affinities stay numeric)
+        assert all(float(r["Tier1_Affinity"]) < 0 for r in rows)
+        # The delivery set was still trimmed by the funnel
+        with open(out_dir / "screening_results.csv", "r", encoding="utf-8") as f:
+            delivered = list(csv.DictReader(f))
+        assert len(delivered) == 1
+        # ratio 1.0 + candidate count > max -> explicit warning (P0a-2 §4.3 ④)
+        assert any(
+            "tier1 ratio 1.0 requested but" in rec.message and "max_candidates 2" in rec.message
+            for rec in caplog.records
+        ), [rec.message for rec in caplog.records]
+
+    def test_no_report_all_skips_export_entirely(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        mock_engine_setup: MockFunnelEngine,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """``--no-report-all`` must not *write* the table at all (no write-then-delete).
+
+        The old implementation always wrote ``full_library_scores.csv`` and unlinked
+        it afterwards, which leaves a silent residue when the unlink fails and
+        deletes a product the checkpoint already paid for.  The flag is now a real
+        export switch on ``ScreeningConfig.report_all``: the exporter must never be
+        called, and the delivery set must not mention the file.
+        """
+        from dockstudio.core import screen_runner as sr
+
+        calls: list[Path] = []
+        real_export = sr.export_full_library_csv
+
+        def _spy(state, ligands, out_path, **kwargs):
+            calls.append(Path(out_path))
+            return real_export(state, ligands, out_path, **kwargs)
+
+        monkeypatch.setattr(sr, "export_full_library_csv", _spy)
+        pdb_path, _ = mock_receptor
+        out_dir = tmp_path / "out_no_report_all"
+        # A stale table from a previous run must be removed, not kept.
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "full_library_scores.csv").write_text("stale\n", encoding="utf-8")
+        args = [
+            "--non-interactive",
+            "--receptor",
+            str(pdb_path),
+            "--library",
+            str(mock_tcm_library),
+            "--box-center",
+            "10.0,10.0,10.0",
+            "--no-report-all",
+            "--out",
+            str(out_dir),
+        ]
+        result = runner.invoke(screen_cli, args)
+        assert result.exit_code == 0, f"Failed: {result.output}"
+        assert (out_dir / "screening_results.csv").is_file()
+        assert (out_dir / "funnel.csv").is_file()
+        assert not (out_dir / "full_library_scores.csv").exists()
+        assert calls == [], "export_full_library_csv must not run under --no-report-all"
+        assert "full_library_scores.csv (--report-all)" not in result.output
+
+    def test_no_tiered_funnel_single_tier_full_export(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        mock_engine_setup: MockFunnelEngine,
+        tmp_path: Path,
+    ):
+        """``--no-tiered-funnel`` disables ratio trimming; the full table still lists every ligand."""
+        pdb_path, _ = mock_receptor
+        out_dir = tmp_path / "out_no_funnel"
+        args = [
+            "--non-interactive",
+            "--receptor",
+            str(pdb_path),
+            "--library",
+            str(mock_tcm_library),
+            "--box-center",
+            "10.0,10.0,10.0",
+            "--no-tiered-funnel",
+            "--no-gnina-rescore",
+            "--out",
+            str(out_dir),
+        ]
+        result = runner.invoke(screen_cli, args)
+        assert result.exit_code == 0, f"Failed: {result.output}"
+        with open(out_dir / "full_library_scores.csv", "r", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 6
+        # Single-tier path records every ligand without ratio cuts -> all reach delivery
+        with open(out_dir / "screening_results.csv", "r", encoding="utf-8") as f:
+            delivered = list(csv.DictReader(f))
+        assert len(delivered) == 6
+
+    def test_full_library_export_failure_fails_the_command(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        mock_engine_setup: MockFunnelEngine,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """P0a-2: a requested-but-failed full-library export must not exit 0.
+
+        The old code swallowed the exception and returned a "successful" report,
+        which is exactly how 98.5% of the MKK4 scores could disappear silently.
+        """
+        from dockstudio.core import screen_runner as sr
+
+        def _boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(sr, "export_full_library_csv", _boom)
+        pdb_path, _ = mock_receptor
+        out_dir = tmp_path / "out_export_fail"
+        result = runner.invoke(
+            screen_cli,
+            [
+                "--non-interactive",
+                "--receptor",
+                str(pdb_path),
+                "--library",
+                str(mock_tcm_library),
+                "--box-center",
+                "10.0,10.0,10.0",
+                "--no-gnina-rescore",
+                "--out",
+                str(out_dir),
+            ],
+        )
+        assert result.exit_code != 0, result.output
+        assert "全库打分表导出失败" in result.output
+        status = json.loads((out_dir / "export_status.json").read_text(encoding="utf-8"))
+        assert status["full_library_scores"]["ok"] is False
+        assert "disk full" in status["full_library_scores"]["error"]
+
 
 # =============================================================================
 # 3. Test Suite: Rich Leaderboard & Alert Badges Rendering
 # =============================================================================
+
 
 class TestRichTableRendering:
     """Validates the terminal Rich leaderboard columns, ordering, and badges."""
@@ -775,3 +1042,197 @@ class TestEndToEndAcceptanceWithVerify:
 
         verify_rc = run_verify(out_dir)
         assert verify_rc == 1
+
+
+# =============================================================================
+# 5. P0b-6/7: macrocycle mode + physiological pH CLI/config passthrough
+# =============================================================================
+
+
+class TestMacrocycleAndPhCliPassthrough:
+    def test_options_declared_with_defaults(self, runner: CliRunner):
+        by_name = {p.name: p for p in screen_cli.params}
+        assert by_name["macrocycle_mode"].default == "auto-split"
+        assert by_name["physiological_ph"].default == pytest.approx(7.4)
+        assert by_name["no_ph_correction"].is_flag is True
+        assert by_name["no_ph_correction"].default is False
+
+        result = runner.invoke(screen_cli, ["--help"])
+        assert result.exit_code == 0
+        for flag in ("--macrocycle-mode", "--physiological-ph", "--no-ph-correction"):
+            assert flag in result.output, f"--help does not list {flag}"
+
+    def test_screening_config_rejects_unknown_macrocycle_mode(self):
+        from pydantic import ValidationError
+
+        assert ScreeningConfig().macrocycle_mode == "auto-split"
+        for mode in ("rigid", "flexible", "auto-split"):
+            assert ScreeningConfig(macrocycle_mode=mode).macrocycle_mode == mode
+        with pytest.raises(ValidationError):
+            ScreeningConfig(macrocycle_mode="rigid-rings")
+
+    @pytest.mark.parametrize(
+        ("args", "expected_ph"),
+        [
+            ([], 7.4),  # documented default
+            (["--physiological-ph", "6.5"], 6.5),
+            (["--no-ph-correction"], None),
+            # --no-ph-correction wins when both are given
+            (["--physiological-ph", "6.5", "--no-ph-correction"], None),
+        ],
+    )
+    def test_headless_forwards_ph_to_prepare_library(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        expected_ph: float | None,
+    ):
+        """P0b-7: the effective pH reaches the *real* prepare_library call."""
+        import dockstudio.cli.commands.screen as screen_mod
+
+        recorded: dict[str, Any] = {}
+
+        class _Stop(Exception):
+            pass
+
+        def _fake_prepare_library(**kwargs):
+            recorded.update(kwargs)
+            raise _Stop()
+
+        monkeypatch.setattr(screen_mod, "prepare_library", _fake_prepare_library)
+        pdb_path, _ = mock_receptor
+        result = runner.invoke(
+            screen_cli,
+            [
+                "--non-interactive",
+                "--receptor",
+                str(pdb_path),
+                "--library",
+                str(mock_tcm_library),
+                "--box-center",
+                "10.0,10.0,10.0",
+                "--out",
+                str(tmp_path / "ph_out"),
+                *args,
+            ],
+        )
+        assert isinstance(result.exception, _Stop), result.output
+        if expected_ph is None:
+            assert recorded["physiological_ph"] is None
+        else:
+            assert recorded["physiological_ph"] == pytest.approx(expected_ph)
+
+    def test_macrocycle_mode_reaches_screening_config(
+        self,
+        runner: CliRunner,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """P0b-6: the CLI mode is carried on ScreeningConfig (t7 wires the library call)."""
+        import dockstudio.cli.commands.screen as screen_mod
+        from dockstudio.core.screen_runner import ScreeningRunner as RealRunner
+
+        captured: dict[str, Any] = {}
+
+        class _Stop(Exception):
+            pass
+
+        class _SpyRunner(RealRunner):
+            def __init__(self, *args, **kwargs):
+                captured["config"] = kwargs.get("config")
+                raise _Stop()
+
+        monkeypatch.setattr(screen_mod, "ScreeningRunner", _SpyRunner)
+        pdb_path, _ = mock_receptor
+        result = runner.invoke(
+            screen_cli,
+            [
+                "--non-interactive",
+                "--receptor",
+                str(pdb_path),
+                "--library",
+                str(mock_tcm_library),
+                "--box-center",
+                "10.0,10.0,10.0",
+                "--macrocycle-mode",
+                "rigid",
+                "--out",
+                str(tmp_path / "mc_out"),
+            ],
+        )
+        assert isinstance(result.exception, _Stop), result.output
+        assert captured["config"].macrocycle_mode == "rigid"
+
+
+# =============================================================================
+# 6. P0b-6/7 programmatic validation (bypassing Click)
+# =============================================================================
+
+
+class TestProgrammaticMacrocycleAndPhValidation:
+    @staticmethod
+    def _headless_kwargs(pdb_path: Path, library_path: Path, out_dir: Path) -> dict[str, Any]:
+        return {
+            "receptor_path": pdb_path,
+            "library_path": library_path,
+            "box_center_str": "10.0,10.0,10.0",
+            "box_size_str": "22.5,22.5,22.5",
+            "tcm_mode": False,
+            "anchor_residues_str": "",
+            "tier1_ratio": 0.15,
+            "tier2_ratio": 0.02,
+            "seeds_str": "42",
+            "strain_threshold": 8.0,
+            "engine_name": "vina",
+            "cpu": 2,
+            "cpu_per_job": 1,
+            "resume": False,
+            "out_dir": out_dir,
+            "enable_gnina_rescore": False,
+            "demo": False,
+        }
+
+    def test_headless_rejects_invalid_macrocycle_mode_without_click(
+        self, mock_receptor: tuple[Path, Path], mock_tcm_library: Path, tmp_path: Path
+    ):
+        """A programmatic caller (API/REPL/tests) bypasses Click's Choice."""
+        from dockstudio.cli.commands.screen import run_screen_headless
+
+        pdb_path, _ = mock_receptor
+        kwargs = self._headless_kwargs(pdb_path, mock_tcm_library, tmp_path / "bad_mc")
+        with pytest.raises(ValueError, match="macrocycle_mode"):
+            run_screen_headless(macrocycle_mode="flexible-rings", **kwargs)
+
+    @pytest.mark.parametrize("ph", [float("nan"), float("inf"), -0.1, 14.1, "abc"])
+    def test_headless_rejects_invalid_ph_without_click(
+        self,
+        mock_receptor: tuple[Path, Path],
+        mock_tcm_library: Path,
+        tmp_path: Path,
+        ph: Any,
+    ):
+        """NaN/Inf/out-of-range pH must never reach the pKa model."""
+        from dockstudio.cli.commands.screen import run_screen_headless
+
+        pdb_path, _ = mock_receptor
+        kwargs = self._headless_kwargs(pdb_path, mock_tcm_library, tmp_path / "bad_ph")
+        with pytest.raises(ValueError, match="physiological_ph"):
+            run_screen_headless(physiological_ph=ph, **kwargs)
+
+    def test_interactive_rejects_invalid_macrocycle_mode_without_click(self):
+        from dockstudio.cli.commands.screen import run_screen_interactive
+
+        with pytest.raises(ValueError, match="macrocycle_mode"):
+            run_screen_interactive(demo=False, macrocycle_mode="bogus")
+
+    def test_interactive_rejects_nan_ph_without_click(self):
+        from dockstudio.cli.commands.screen import run_screen_interactive
+
+        with pytest.raises(ValueError, match="physiological_ph"):
+            run_screen_interactive(demo=False, physiological_ph=float("nan"))

@@ -14,6 +14,7 @@ Acceptance Tests:
 from __future__ import annotations
 
 import csv
+import json
 import math
 import shutil
 import statistics
@@ -927,12 +928,15 @@ def _verify_t5(
 
         expected_docked = n_raw + n_aglycone_generated
                           - (desalt + dedup + chiral_failed + prep_failed
-                             + funnel_filtered + dock_failed)
+                             + prep_timeout + funnel_filtered + dock_failed)
 
     ``aglycone_generated`` accounts for TCM dual-track derivatives added to the
     docking pool, while ``funnel_filtered`` separates hierarchical-funnel
-    eliminations from genuine docking engine failures. Missing keys count as 0
-    so that legacy packages (pre-P1-6 funnel.csv) still verify correctly.
+    eliminations from genuine docking engine failures. ``prep_timeout`` is the
+    Stage-2 watchdog bucket (P0a-5): it is a real preparation loss, so a package
+    whose funnel.csv records one must not read as "off by N molecules". Missing
+    keys count as 0 so that legacy packages (pre-P1-6 funnel.csv) still verify
+    correctly.
     """
     if not pkg.funnel_path:
         return TestResult(
@@ -945,6 +949,28 @@ def _verify_t5(
             message="交付包缺少清洗漏斗数据 (D10)",
         )
 
+    # P0a-2: a requested-but-failed full-library export is a delivery loss, not a
+    # cosmetic log line.  ``export_status.json`` is written by the runner so the
+    # verdict survives the process; without it the package could pass every count
+    # check while 98.5% of the scored molecules are missing.
+    export_status_path = pkg.root / "export_status.json"
+    if export_status_path.is_file():
+        try:
+            export_status = json.loads(export_status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            export_status = {}
+        full_status = (export_status or {}).get("full_library_scores") or {}
+        if isinstance(full_status, dict) and full_status.get("ok") is False:
+            return TestResult(
+                test_id="T5",
+                name="筛选漏斗自洽",
+                passed=False,
+                status="FAIL",
+                threshold="全库打分表导出成功 (--report-all)",
+                observed=f"full_library_scores.csv 导出失败: {full_status.get('error')}",
+                message="全库打分表导出失败，交付包丢失全部已打分配体 (export_status.json)",
+            )
+
     funnel = load_funnel_data(pkg.funnel_path)
     n_raw = funnel.get("raw") or funnel.get("raw_library") or funnel.get("initial") or 0
     # TCM dual-track: derived aglycones increase the docking pool beyond n_raw.
@@ -953,6 +979,9 @@ def _verify_t5(
     n_dedup = funnel.get("dedup") or 0
     n_chiral_failed = funnel.get("chiral_failed") or 0
     n_prep_failed = funnel.get("prep_failed") or 0
+    # P0a-5: Stage-2 watchdog kills are a preparation loss of their own; without
+    # this term a package with prep_timeout > 0 always failed T5 by that margin.
+    n_prep_timeout = funnel.get("prep_timeout") or 0
     # Hierarchical-funnel eliminations (thresholds / convergence / strain QC) are
     # NOT docking failures; keep them in a separate accounting bucket.
     if "funnel_filtered" in funnel:
@@ -965,7 +994,13 @@ def _verify_t5(
     n_docked_success = funnel.get("docked_success") or funnel.get("final_scored") or 0
 
     total_losses = (
-        n_desalt + n_dedup + n_chiral_failed + n_prep_failed + n_funnel_filtered + n_dock_failed
+        n_desalt
+        + n_dedup
+        + n_chiral_failed
+        + n_prep_failed
+        + n_prep_timeout
+        + n_funnel_filtered
+        + n_dock_failed
     )
     expected_docked = n_raw + n_aglycone - total_losses
     actual_rows = len(energy_rows)
@@ -978,7 +1013,7 @@ def _verify_t5(
     status = "PASS" if passed else "FAIL"
     obs = (
         f"Raw={n_raw}+苷元={n_aglycone}-损耗={total_losses}"
-        f"(漏斗淘汰={n_funnel_filtered},对接失败={n_dock_failed})"
+        f"(漏斗淘汰={n_funnel_filtered},对接失败={n_dock_failed},预处理超时={n_prep_timeout})"
         f"→期望={expected_docked},成功={n_docked_success},结果行={actual_rows},差值={total_disc}"
     )
 

@@ -16,6 +16,7 @@ from typing import Any
 from ..config import bundled_engine_binary
 from ..logging import get_logger
 from ..models import DockingError, EngineUnavailableError, Pose
+from ..prep.macrocycle import pdbqt_glue_atom_types
 from .base import GNINA_CNN_MISSING, EngineManifest, marker
 from .vina import VinaEngine, _key_lines
 
@@ -249,6 +250,16 @@ class GninaEngine(VinaEngine):
         """
         if staged.suffix.lower() != ".pdbqt":
             return staged
+        # P0b-6: gnina's PDBQT reader aborts on Meeko's G0/CG0 pseudo atom
+        # ("Element 'G'"). Fail with an actionable message instead of a parse
+        # error, and only for a PDBQT - the closed-ring SDF path is unaffected.
+        glue = pdbqt_glue_atom_types(staged.read_text(encoding="utf-8", errors="replace"))
+        if glue:
+            raise DockingError(
+                "GNINA 无法读取含 G0/CG0 伪原子的 PDBQT（Element 'G'）；"
+                "请把 Meeko 重建后的闭环 SDF 交给 GNINA，"
+                "或用 --macrocycle-mode rigid 重新准备配体"
+            )
         text = staged.read_text(encoding="utf-8", errors="replace")
         if "MODEL" not in text and "ENDMDL" not in text:
             return staged  # plain single-pose PDBQT: nothing to normalise
