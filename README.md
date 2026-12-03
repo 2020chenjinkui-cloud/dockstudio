@@ -27,6 +27,10 @@ Molecular docking usually means juggling CLI tools, file-format converters and s
 - Five-step wizard: receptor → ligand → pocket → docking → analysis, each step validated with clear guidance
 - Built-in **one-click example project**: ligand/receptor of HIV-1 protease (1HSG) pre-staged for a full end-to-end run
 - Batch virtual screening: molecule library queues, pause/cancel, affinity ranking, one-click CSV export
+- **Dual-track ranking**: `screening_results.csv` ranks parent molecules and TCM-derived aglycones **separately** (`Track` ∈ `parent|aglycone`, with `Rank_By_Affinity` / `Rank_By_ECR` restarting at 1 in each track), and carries `PAINS_Clean` / `Is_Clean_Cluster_Rep` plus PLIP interaction counts
+- **`Rank` is a composite (ECR) rank, not an affinity rank** — it is a consensus of affinity, SILE, CNN score and anchor match. Read `Rank_By_Affinity` for the pure binding-energy leaderboard
+- **Tier-1 search depth is configurable, not hard-coded**: `--tier1-exhaustiveness` (1–64) / `--tier1-fast` (= 4). The default stays 4 — the measured Uni-Dock GPU run shows exhaustiveness 8 costs ~3x the wall clock per molecule for a ranking shift the external ruler cannot see (see `docs/bench/2026-12-02-tier1-depth-results.json`). `conf.txt` records `tier1_exhaustiveness` so a delivered run can state its own filter depth
+- **PLIP interaction counts on Tier 3 + typed anchors**: `--enable-plip-tier3` (default on for the delivered Top-100) runs the isolated PLIP subprocess and fills `PLIP_HBonds` / `PLIP_Anchor_HBonds` / `PLIP_Hydrophobic` / `PLIP_Pi_SaltBridge`; `--anchor-mode contact|hbond|typed` switches the anchor verdict from the P0 4 Å contact rule to interaction-typed matching (`--anchor-typed "GLU179:A:hbond,MET181:A:any"`). When PLIP is unavailable the run degrades to contact, writes `PLIP_UNAVAILABLE` into `Alerts`, and leaves the four columns **empty** (never 0 = "measured zero")
 - Flexible receptor residues support with plain-English validation errors
 - **Equivalent CLI reproduction**: every GUI run shows the exact `vina`/`smina` command it executes
 

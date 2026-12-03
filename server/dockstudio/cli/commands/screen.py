@@ -42,17 +42,23 @@ from rich.progress import (
 from rich.table import Table
 from rich.text import Text
 
+from ... import models as models_mod
 from ...analysis.pockets import detect_pockets
+from ...analysis.scoring_rigor import STRAIN_MODES, parse_ecr_weights
 from ...config import get_settings
 from ...core.orchestrator import PrepareRegistry
 from ...core.screen_runner import ScreeningProgressEvent, ScreeningRunner
 from ...engines import available_engines, get_engine
 from ...logging import get_logger
 from ...models import (
+    ANCHOR_MODES,
+    ANCHOR_TYPED_KINDS,
+    STRAIN_CHEMOTYPES,
     Box,
     DockParams,
     ScreeningCandidateRow,
     ScreeningConfig,
+    parse_typed_anchors,
 )
 from ...prep.library import DEFAULT_PHYSIOLOGICAL_PH, prepare_library
 from ...prep.receptor import prepare_receptor
@@ -572,6 +578,23 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
         overrides.get("physiological_ph", DEFAULT_PHYSIOLOGICAL_PH),
         bool(overrides.get("no_ph_correction", False)),
     )
+    # P1-9: validate the strain policy before any prompt/setup (same contract as
+    # the macrocycle mode / physiological pH above).
+    resolve_strain_mode_choice(overrides.get("strain_mode"))
+    resolve_strain_threshold_overrides(overrides.get("strain_threshold_overrides"))
+    # P1-10: the wizard does not prompt for search depth (it is a perf/depth knob,
+    # not a science decision), but a programmatic override must still be validated
+    # before the run starts instead of dying inside the config constructor.
+    _tier1_depth = resolve_tier1_exhaustiveness(
+        overrides.get("tier1_exhaustiveness"), fast=bool(overrides.get("tier1_fast", False))
+    )
+    # P1-11: anchor semantics are a science decision the wizard does ask about,
+    # but a programmatic override still has to be validated before any prompt.
+    _anchor_mode = resolve_anchor_mode(overrides.get("anchor_mode"))
+    _anchor_typed = resolve_anchor_typed(overrides.get("anchor_typed"))
+    if _anchor_mode == "typed" and not _anchor_typed:
+        raise ValueError("anchor_mode=typed requires at least one anchor_typed entry")
+    _plip_top_n = resolve_plip_tier3_top_n(overrides.get("plip_tier3_top_n"))
     settings = get_settings()
     registry = PrepareRegistry(settings)
 
@@ -749,11 +772,18 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
         else:
             anchor_choices = [
                 ("不设锚定残基 (标准全口袋对接)", "允许配体在整个搜索盒内部自由结合"),
-                ("手动输入关键残基代码", "输入活性中心关键催化残基 (例如: ASP25:A,THR80:A)"),
+                (
+                    "手动输入关键残基代码 (contact 4Å 接触)",
+                    "输入活性中心关键催化残基 (例如: ASP25:A,THR80:A)",
+                ),
+                (
+                    "typed 锚点 (RES:CHAIN:TYPE，需要 PLIP)",
+                    "逐条要求指定类型的相互作用，避免 4Å 疏水擦边球假阳性",
+                ),
             ]
-            anchor_mode = select_one("选择锚定残基设定方式:", anchor_choices, default=0)
+            anchor_pick = select_one("选择锚定残基设定方式:", anchor_choices, default=0)
             parsed_anchors = []
-            if anchor_mode == 1:
+            if anchor_pick == 1:
                 raw_anchors = _prompt_text(
                     "请输入锚定残基代码 (逗号分隔，如 ASP25:A,THR80:A)", default="ASP25:A,THR80:A"
                 )
@@ -762,6 +792,22 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 ]
                 console.print(
                     f"[bold #4EBA65]✓ 药效团锚定残基:[/bold #4EBA65] {', '.join(parsed_anchors)}"
+                )
+            elif anchor_pick == 2:
+                raw_typed = _prompt_text(
+                    "请输入 typed 锚点 (逗号分隔，语法 RES:CHAIN:TYPE，"
+                    "TYPE ∈ hbond|hydrophobic|pi|salt|any)",
+                    default="GLU179:A:hbond,MET181:A:any",
+                )
+                try:
+                    _anchor_typed = resolve_anchor_typed(raw_typed)
+                except ValueError as exc:
+                    console.print(f"[bold #FF6B80]错误: {exc}[/]")
+                    return 2
+                _anchor_mode = "typed"
+                parsed_anchors = [spec.rsplit(":", 1)[0] for spec in _anchor_typed]
+                console.print(
+                    f"[bold #4EBA65]✓ typed 锚点:[/bold #4EBA65] {', '.join(_anchor_typed)}"
                 )
             else:
                 console.print("[dim]未设定锚定残基，执行全口袋自由对接[/dim]")
@@ -909,7 +955,12 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 style="#CCCCCC",
             )
             preflight.append(
-                f"• 药效锚定: {', '.join(parsed_anchors) if parsed_anchors else '全口袋自由结合'}\n",
+                f"• 药效锚定: {', '.join(parsed_anchors) if parsed_anchors else '全口袋自由结合'} "
+                f"(语义: {_anchor_mode})\n",
+                style="#CCCCCC",
+            )
+            preflight.append(
+                f"• PLIP Tier-3: {'Top-' + str(_plip_top_n) if overrides.get('enable_plip_tier3', True) and _plip_top_n > 0 else '关闭'}\n",
                 style="#CCCCCC",
             )
             _no_funnel = bool(overrides.get("no_tiered_funnel", False))
@@ -938,6 +989,13 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 f"• 大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}\n",
                 style="#CCCCCC",
             )
+            # P1-10: the Tier-1 depth is part of what makes two runs comparable,
+            # so it belongs in the pre-flight summary, not only in the log.
+            preflight.append(
+                f"• Tier1 搜索深度: exhaustiveness={_tier1_depth}"
+                f"{' (--tier1-fast)' if bool(overrides.get('tier1_fast')) else ''}\n",
+                style="#CCCCCC",
+            )
             preflight.append(
                 f"• 计算后端: 引擎 {resolved_engine.manifest.name} · 总 CPU {total_cpus} (每任务 {cpu_per_job} 线程)\n",
                 style="#CCCCCC",
@@ -958,12 +1016,44 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             tcm_deglycosylation=tcm_mode,
             enable_tiered_funnel=not bool(overrides.get("no_tiered_funnel", False)),
             tier1_keep_ratio=tier1_ratio,
+            # P1-9: the wizard's preset only tunes the SILE leg; the affinity leg
+            # keeps the documented default (or a programmatic override).
+            tier1_affinity_ratio=float(overrides.get("tier1_affinity_ratio", 0.15)),
+            sile_exponent=float(overrides.get("sile_exponent", 0.3)),
+            # P1-10: the wizard does not prompt for these; a programmatic caller
+            # (API/REPL/tests) may still pass them through ``overrides``.
+            ecr_weights=resolve_ecr_weights(overrides.get("ecr_weights")),
+            ecr_sigma=resolve_ecr_sigma(overrides.get("ecr_sigma")),
+            ecr_sigma_fraction=(
+                float(overrides["ecr_sigma_fraction"])
+                if overrides.get("ecr_sigma_fraction") is not None
+                else None
+            ),
             tier1_max_candidates=2 if demo else int(overrides.get("tier1_max") or 1000),
             tier2_seeds=parsed_seeds,
             tier2_keep_ratio=tier2_ratio,
             tier2_max_candidates=2 if demo else int(overrides.get("tier2_max") or 100),
             max_strain_kcal=strain_threshold,
+            # P1-9 strain tiering: the wizard keeps the documented default policy
+            # (positivity: the wizard only tunes the threshold) while a
+            # programmatic override can still select veto / a hard cap.
+            strain_mode=str(overrides.get("strain_mode", DEFAULT_STRAIN_MODE)),
+            strain_hard_cap_kcal=(
+                float(overrides["strain_hard_cap_kcal"])
+                if overrides.get("strain_hard_cap_kcal") is not None
+                else None
+            ),
+            strain_thresholds_by_chemotype=resolve_strain_threshold_overrides(
+                overrides.get("strain_threshold_overrides")
+            ),
             anchor_residues=parsed_anchors,
+            # P1-11: anchor semantics + PLIP Tier-3 pass (validated above).
+            anchor_mode=_anchor_mode,
+            anchor_typed=_anchor_typed,
+            enable_plip_tier3=bool(overrides.get("enable_plip_tier3", True)),
+            plip_tier3_top_n=_plip_top_n,
+            # P1-10: Tier-1 search depth (validated above, before any prompt).
+            tier1_exhaustiveness=_tier1_depth,
             enable_gnina_rescore=enable_gnina,
             engine=resolved_engine.manifest.name,
             cpu=total_cpus,
@@ -1055,6 +1145,200 @@ DEDUP_CHOICES = ("inchikey", "none")
 #: the config rejects one supplied programmatically.
 MACROCYCLE_MODE_CHOICES = ("rigid", "flexible", "auto-split")
 DEFAULT_MACROCYCLE_MODE = "auto-split"
+#: Strain tiering (P1-9).  Mirrors ``ScreeningConfig.strain_mode``; the click
+#: ``Choice`` rejects an unknown value at parse time and the ``Literal`` on the
+#: config rejects one supplied programmatically.  ``penalty`` is the default
+#: because the measured glycoside strain distribution is a size/flexibility
+#: artefact - but see ``ScreeningConfig.strain_mode`` for the counter-evidence:
+#: removing the veto rescues exactly one glycoside and the real bottleneck is the
+#: SILE size bias, so this is a tiering fix, never a "glycoside rescue".
+STRAIN_MODE_CHOICES = STRAIN_MODES
+DEFAULT_STRAIN_MODE = "penalty"
+
+#: Anchor-match semantics (P1-11).  ``contact`` is the P0 4 Å rule; ``hbond`` /
+#: ``typed`` require a real interaction analysis (PLIP when available).
+ANCHOR_MODE_CHOICES = ANCHOR_MODES
+DEFAULT_ANCHOR_MODE = "contact"
+DEFAULT_PLIP_TIER3_TOP_N = 100
+
+
+def resolve_anchor_mode(value: str | None) -> str:
+    """Validate ``--anchor-mode`` at the entry point (fail closed, normalised).
+
+    The Pydantic ``Literal`` on :class:`ScreeningConfig` re-validates for
+    programmatic callers, but resolving here gives the wizard and headless paths
+    the same error before any file system or engine work happens.
+    """
+    mode = str(value or DEFAULT_ANCHOR_MODE).strip().lower()
+    if mode not in ANCHOR_MODE_CHOICES:
+        raise ValueError(f"anchor_mode must be one of {ANCHOR_MODE_CHOICES}, got {value!r}")
+    return mode
+
+
+def resolve_anchor_typed(value: str | list[str] | None) -> list[str]:
+    """Parse ``--anchor-typed`` at the CLI boundary (P1-11 parse-time errors).
+
+    Accepts the raw comma/semicolon separated string (CLI) or an already-split
+    sequence (programmatic caller).  Every entry is validated here - an unknown
+    residue name, unknown PLIP type or malformed chain must be a parse-time
+    error, not a run that silently matches nothing.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        chunks = [c.strip() for c in value.replace(";", ",").split(",") if c.strip()]
+    else:
+        chunks = [str(c).strip() for c in value if str(c).strip()]
+    return parse_typed_anchors(chunks)
+
+
+def resolve_anchor_typed_for_click(
+    ctx: click.Context, param: click.Parameter, value: str | None
+) -> list[str]:
+    """Click callback: validate ``--anchor-typed`` while parsing the command line."""
+    try:
+        return resolve_anchor_typed(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
+
+
+def resolve_plip_tier3_top_n(value: int | None) -> int:
+    """Effective PLIP Top-N (P1-11): explicit value or the documented 100."""
+    if value is None:
+        return DEFAULT_PLIP_TIER3_TOP_N
+    try:
+        top_n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"plip_tier3_top_n must be an integer, got {value!r}") from exc
+    if top_n < 0:
+        raise ValueError(f"plip_tier3_top_n must be >= 0, got {value!r}")
+    return top_n
+
+
+def resolve_ecr_weights(value: str | None) -> dict[str, float]:
+    """Validate/normalise ``--ecr-weights`` at the entry point (P1-10).
+
+    Routed through :func:`parse_ecr_weights` so the CLI and the API cannot diverge:
+    unknown metric names are warned about and dropped, an empty spec yields the
+    documented default set, and the result is normalised to sum to 1.0 before it
+    ever reaches ``ScreeningConfig``.
+    """
+    return parse_ecr_weights(value)
+
+
+def resolve_ecr_sigma(value: float | None) -> float | None:
+    """Validate ``--ecr-sigma`` (P1-10); ``None`` keeps the P0 fraction rule."""
+    if value is None:
+        return None
+    try:
+        sigma = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"ecr_sigma must be a number, got {value!r}") from None
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError(f"ecr_sigma must be a positive finite number, got {value!r}")
+    return sigma
+
+
+def resolve_strain_mode_choice(value: str | None) -> str:
+    """Validate ``--strain-mode`` at the entry point (fail closed, normalised).
+
+    The Pydantic ``Literal`` already rejects a bad value, but doing it here gives
+    the *same* error on the wizard and the headless path (which otherwise fail at
+    two different depths) and normalises case/whitespace before it reaches config.
+    """
+    mode = str(value or DEFAULT_STRAIN_MODE).strip().lower()
+    if mode not in STRAIN_MODE_CHOICES:
+        raise ValueError(f"strain_mode must be one of {STRAIN_MODE_CHOICES}, got {value!r}")
+    return mode
+
+
+def resolve_strain_threshold_overrides(
+    value: dict[str, float] | str | None,
+) -> dict[str, float]:
+    """Accept either a parsed mapping (programmatic caller) or the raw CLI string.
+
+    Both entry paths (headless and the wizard) go through this one function so a
+    dict from the API and a string from click cannot diverge in validation.
+    """
+    if isinstance(value, dict):
+        # Route the mapping through the same validator as the string form.
+        merged: dict[str, float] = {}
+        for name, raw in value.items():
+            merged.update(parse_strain_threshold_overrides(f"{name}={raw}"))
+        return merged
+    return parse_strain_threshold_overrides(value)
+
+
+def parse_strain_threshold_overrides(spec: str | None) -> dict[str, float]:
+    """Parse ``--strain-threshold-chemotype`` ("glycoside=20,aglycone=10").
+
+    Unparseable input is a configuration error, not a silent no-op: a typo in a
+    chemotype name would otherwise leave the production threshold untouched while
+    the user believes a measured override is in force.
+    """
+    overrides: dict[str, float] = {}
+    for chunk in str(spec or "").replace(";", ",").split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"strain threshold override must be chemotype=value, got {item!r}")
+        name, raw = (part.strip() for part in item.split("=", 1))
+        if name not in STRAIN_CHEMOTYPES:
+            raise ValueError(
+                f"unknown chemotype {name!r} in --strain-threshold-chemotype; "
+                f"expected one of {STRAIN_CHEMOTYPES}"
+            )
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"strain threshold for {name!r} must be a number, got {raw!r}"
+            ) from exc
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"strain threshold for {name!r} must be finite and positive")
+        overrides[name] = value
+    return overrides
+
+
+#: Tier-1 search depth presets are re-exported from ``models`` (P1-10) so the
+#: config default, the CLI resolver and the docs cannot disagree.  ``--tier1-fast``
+#: is an *alias* for ``--tier1-exhaustiveness 4`` - the pre-P1 constant - so a
+#: million-compound library keeps a one-flag switch back to the cheap pass.  8 is
+#: the ``balance`` depth the plan proposed as a new default; it stays opt-in
+#: because the GPU measurement shows ~3x the cost per molecule (see
+#: ``docs/bench/2026-12-02-tier1-depth-results.json``).
+TIER1_EXHAUSTIVENESS_FAST = models_mod.TIER1_EXHAUSTIVENESS_FAST
+TIER1_EXHAUSTIVENESS_DEFAULT = models_mod.TIER1_EXHAUSTIVENESS_DEFAULT
+
+
+def resolve_tier1_exhaustiveness(value: int | None, fast: bool = False) -> int:
+    """Effective Tier-1 depth, with ``--tier1-fast`` taking precedence.
+
+    Order of precedence, stated explicitly because a silent winner is how a
+    "fast" run ends up at 8:
+
+    1. ``--tier1-fast`` -> :data:`TIER1_EXHAUSTIVENESS_FAST` (4), always.  The
+       flag exists to mean "give me the cheap pass"; letting an explicitly
+       supplied ``--tier1-exhaustiveness 16`` override it would make the same
+       command line mean different things depending on argument order.
+    2. an explicitly supplied ``--tier1-exhaustiveness`` (1..64).
+    3. :data:`TIER1_EXHAUSTIVENESS_DEFAULT` (4) when nothing was supplied.
+
+    Range is validated here (not only by click's ``IntRange``) because the
+    wizard/REPL path can call this programmatically.
+    """
+    if fast:
+        return TIER1_EXHAUSTIVENESS_FAST
+    if value is None:
+        return TIER1_EXHAUSTIVENESS_DEFAULT
+    try:
+        depth = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"tier1_exhaustiveness must be an integer, got {value!r}") from exc
+    if not (1 <= depth <= 64):
+        raise ValueError(f"tier1_exhaustiveness must be within [1, 64], got {value!r}")
+    return depth
 
 
 def default_prep_workers() -> int:
@@ -1189,12 +1473,60 @@ def run_screen_headless(
     macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
     physiological_ph: float | None = DEFAULT_PHYSIOLOGICAL_PH,
     no_ph_correction: bool = False,
+    # P1-9 dual-track promotion: SILE Top X% ∪ Affinity Top Y%, plus the SILE
+    # size exponent.  Defaults keep the documented behaviour; ``0.0`` for the
+    # affinity ratio reproduces the pre-P1 single-track cut-off.
+    tier1_affinity_ratio: float = 0.15,
+    sile_exponent: float = 0.3,
+    # P1-9 strain tiering: ``penalty`` (default) keeps the strain-corrected
+    # affinity in SILE and only rejects above the hard cap; ``veto`` reproduces
+    # the P0 line.  The per-chemotype overrides replace the global threshold for
+    # the listed chemotypes and fall back for the rest.
+    strain_mode: str = DEFAULT_STRAIN_MODE,
+    strain_hard_cap_kcal: float | None = None,
+    strain_threshold_overrides: dict[str, float] | str | None = None,
+    # P1-10 Tier-1 search depth.  ``tier1_exhaustiveness=None`` means "not given"
+    # so this function can tell an explicit ``--tier1-exhaustiveness 4`` from the
+    # flag being absent; ``tier1_fast`` is the library-scale alias for 4 and wins
+    # over both (see :func:`resolve_tier1_exhaustiveness`).
+    tier1_exhaustiveness: int | None = None,
+    tier1_fast: bool = False,
+    # P1-11 PLIP Tier-3 + typed anchors.  ``enable_plip_tier3`` defaults ON for
+    # the delivered Top-N (100 by default); the PLIP pass is bounded by
+    # ``plip_tier3_top_n`` because it costs ~0.5-4 s per pose.  ``anchor_mode``
+    # switches the anchor verdict between the P0 4 Å contact rule and the
+    # PLIP-typed semantics; ``anchor_typed`` is the ``RES:CHAIN:TYPE`` list.
+    enable_plip_tier3: bool = True,
+    plip_tier3_top_n: int | None = None,
+    anchor_mode: str = DEFAULT_ANCHOR_MODE,
+    anchor_typed: str | list[str] | None = None,
+    # P1-10 ECR corrections.  ``ecr_weights`` accepts the CLI string form or an
+    # already-parsed mapping; ``ecr_sigma``/``ecr_sigma_fraction`` are ``None`` by
+    # default, which keeps the P0 rule ``max(1.0, 0.05*N)`` untouched until the
+    # external 4,580-compound benchmark says a different scale ranks better.
+    ecr_weights: str | dict[str, float] | None = None,
+    ecr_sigma: float | None = None,
+    ecr_sigma_fraction: float | None = None,
 ) -> int:
     """Executes high-throughput screening in non-interactive headless mode."""
     # P0b-6/7: validate before touching the filesystem/engine so a programmatic
     # caller (API, tests, REPL) gets a clear failure instead of a silent fallback.
     macrocycle_mode = resolve_macrocycle_mode(macrocycle_mode)
     physiological_ph = resolve_physiological_ph(physiological_ph, no_ph_correction)
+    # P1-9: same fail-closed discipline for the strain policy.  A typo must be a
+    # configuration error here, not an unrelated Pydantic Literal error deep in
+    # the config constructor and certainly not a silent fallback.
+    strain_mode = resolve_strain_mode_choice(strain_mode)
+    # P1-10: same discipline for the Tier-1 depth (the click IntRange only guards
+    # the command line; the wizard/REPL/API paths bypass it).
+    tier1_depth = resolve_tier1_exhaustiveness(tier1_exhaustiveness, fast=tier1_fast)
+    # P1-11: anchor mode / typed anchors / PLIP Top-N are validated before any
+    # prompt or file work, exactly like the other P1 policies above.
+    anchor_mode = resolve_anchor_mode(anchor_mode)
+    typed_anchors = resolve_anchor_typed(anchor_typed)
+    if anchor_mode == "typed" and not typed_anchors:
+        raise ValueError("--anchor-mode typed requires at least one --anchor-typed entry")
+    plip_top_n = resolve_plip_tier3_top_n(plip_tier3_top_n)
     settings = get_settings()
     registry = PrepareRegistry(settings)
     prep_workers = resolve_prep_workers(prep_workers)
@@ -1259,9 +1591,19 @@ def run_screen_headless(
     parsed_anchors = [
         a.strip().upper() for a in anchor_residues_str.replace(";", ",").split(",") if a.strip()
     ]
+    # Typed anchors imply their residue labels; the config validator would do
+    # this too, but the pre-run summary below reads ``parsed_anchors``.
+    for _typed_spec in typed_anchors:
+        _typed_label = _typed_spec.rsplit(":", 1)[0]
+        if _typed_label not in parsed_anchors:
+            parsed_anchors.append(_typed_label)
 
     resolved_engine = _resolve_engine(engine_name)
     total_cpu = cpu or max(2, min(os.cpu_count() or 4, 16))
+
+    # P1-9: the override map may arrive as a parsed dict (programmatic callers) or
+    # as the raw CLI string; both go through the same validation.
+    _strain_overrides = resolve_strain_threshold_overrides(strain_threshold_overrides)
 
     config = ScreeningConfig(
         receptor_id=rec_id,
@@ -1271,12 +1613,29 @@ def run_screen_headless(
         tcm_deglycosylation=tcm_mode,
         enable_tiered_funnel=not no_tiered_funnel,
         tier1_keep_ratio=tier1_ratio,
+        # P1-9: SILE Top X% ∪ Affinity Top Y%; 0.0 reproduces the P0 single track.
+        tier1_affinity_ratio=float(tier1_affinity_ratio),
+        sile_exponent=float(sile_exponent),
+        # P1-10: normalised at the entry point; empty -> documented default set.
+        ecr_weights=resolve_ecr_weights(ecr_weights),
+        ecr_sigma=resolve_ecr_sigma(ecr_sigma),
+        ecr_sigma_fraction=(float(ecr_sigma_fraction) if ecr_sigma_fraction is not None else None),
         tier1_max_candidates=2 if demo else int(tier1_max),
         tier2_seeds=parsed_seeds,
         tier2_keep_ratio=tier2_ratio,
         tier2_max_candidates=2 if demo else int(tier2_max),
         max_strain_kcal=strain_threshold,
+        strain_mode=str(strain_mode),  # P1-9: Literal-validated in the constructor
+        strain_hard_cap_kcal=strain_hard_cap_kcal,
+        strain_thresholds_by_chemotype=_strain_overrides,
         anchor_residues=parsed_anchors,
+        # P1-11: anchor semantics + PLIP Tier-3 pass.
+        anchor_mode=anchor_mode,
+        anchor_typed=typed_anchors,
+        enable_plip_tier3=bool(enable_plip_tier3),
+        plip_tier3_top_n=plip_top_n,
+        # P1-10: Tier-1 search depth (4 = the historical cheap pass, 8 = balance).
+        tier1_exhaustiveness=tier1_depth,
         enable_gnina_rescore=enable_gnina_rescore,
         engine=resolved_engine.manifest.name,
         cpu=total_cpu,
@@ -1301,6 +1660,13 @@ def run_screen_headless(
     )
     _ph_desc = "关闭 (中性标准态)" if physiological_ph is None else f"{physiological_ph:.1f}"
     console.print(f"[dim]大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}[/dim]")
+    _plip_desc = (
+        f"Top-{plip_top_n} PLIP 相互作用分析"
+        if enable_plip_tier3 and plip_top_n > 0
+        else "关闭 (PLIP_* 列留空)"
+    )
+    _typed_desc = f" · typed 锚点={', '.join(typed_anchors)}" if anchor_mode == "typed" else ""
+    console.print(f"[dim]锚点语义: {anchor_mode}{_typed_desc} · PLIP: {_plip_desc}[/dim]")
     if not no_tiered_funnel:
         console.print(
             f"[dim]漏斗上限: Tier1 max={2 if demo else int(tier1_max)} · Tier2 max={2 if demo else int(tier2_max)} · "
@@ -1410,11 +1776,129 @@ def run_screen_headless(
     help="口袋关键药效团锚定残基列表，逗号分隔 (例如 'ASP25:A,THR80:A')",
 )
 @click.option(
+    "--anchor-mode",
+    type=click.Choice(ANCHOR_MODE_CHOICES, case_sensitive=False),
+    default=DEFAULT_ANCHOR_MODE,
+    show_default=True,
+    help=(
+        "锚点判定语义: contact=P0 4Å 重原子接触 (默认); hbond=必须形成氢键; "
+        "typed=按 --anchor-typed 的 RES:CHAIN:TYPE 逐条判定 (需要 PLIP)"
+    ),
+)
+@click.option(
+    "--anchor-typed",
+    type=str,
+    default="",
+    callback=resolve_anchor_typed_for_click,
+    help=(
+        "typed 锚点列表 (仅 --anchor-mode typed 生效)，逗号分隔，语法 RES:CHAIN:TYPE，"
+        f"TYPE ∈ {'|'.join(ANCHOR_TYPED_KINDS)}；非法残基/类型在解析期报错 "
+        "(例如 'GLU179:A:hbond,MET181:A:any')"
+    ),
+)
+@click.option(
+    "--enable-plip-tier3/--no-plip-tier3",
+    default=True,
+    show_default=True,
+    help=(
+        "Tier 3 对交付 Top-N 候选运行隔离 PLIP 子进程并写 PLIP_* 四列 (默认开启)；"
+        "PLIP 不可用时降级 contact 并在 Alerts 写 PLIP_UNAVAILABLE，四列留空"
+    ),
+)
+@click.option(
+    "--plip-tier3-top-n",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        f"参与 PLIP 分析的 Tier-3 候选数上限 (默认 {DEFAULT_PLIP_TIER3_TOP_N}；"
+        "0 等价于关闭，PLIP_* 列留空)"
+    ),
+)
+@click.option(
     "--tier1-ratio",
     type=click.FloatRange(min=0.001, max=1.0),
     default=0.15,
     show_default=True,
     help="Tier 1 快速粗筛晋级比例 (按 SILE 排序)",
+)
+@click.option(
+    "--tier1-affinity-ratio",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.15,
+    show_default=True,
+    help=(
+        "Tier 1 亲和力轨晋级比例：晋级集合为 SILE Top X% ∪ Affinity Top Y% "
+        "(0 表示退回单轨 SILE，复现 P0 行为)"
+    ),
+)
+@click.option(
+    "--sile-exponent",
+    type=click.FloatRange(min=0.05, max=1.0),
+    default=0.3,
+    show_default=True,
+    help="SILE 尺寸校正指数 (SILE = -ΔG / N_heavy^exp；默认 0.3 为历史值)",
+)
+@click.option(
+    "--ecr-weights",
+    type=str,
+    default=None,
+    help=(
+        "ECR 指标权重 'm=w,...'；默认 affinity_mean=0.3,sile=0.3,cnn_score=0.2,"
+        "anchor_match_ratio=0.2。未知指标名告警后忽略、权重自动归一化；"
+        "affinity_corrected 为可选指标（张力惩罚后的 affinity_mean，与其同时计入会重复计权）"
+    ),
+)
+@click.option(
+    "--ecr-sigma",
+    type=click.FloatRange(min=0.001, max=1_000_000.0),
+    default=None,
+    help="ECR 衰减尺度 sigma_r；默认 max(1.0, 0.05·N) 保持 P0 行为（是否调 0.10·N 由外部标尺实测决定）",
+)
+@click.option(
+    "--ecr-sigma-fraction",
+    type=click.FloatRange(min=0.001, max=1.0),
+    default=None,
+    help="默认 sigma 规则中的 N 系数（默认 0.05 = P0；供外部标尺对照 0.10 时使用）",
+)
+@click.option(
+    "--tier1-exhaustiveness",
+    type=click.IntRange(min=1, max=64),
+    default=None,
+    help=(
+        "Tier 1 快速粗筛的搜索深度 (1-64；未给出时按 --tier1-fast/默认解析)。"
+        "Uni-Dock 上 <=4 映射 fast、5..16 映射 balance；深度越大越慢"
+    ),
+)
+@click.option(
+    "--tier1-fast",
+    is_flag=True,
+    default=False,
+    help="等价于 --tier1-exhaustiveness 4（P0 的快速档，百万级库用；与本档默认行为一致）",
+)
+@click.option(
+    "--strain-mode",
+    type=click.Choice(STRAIN_MODE_CHOICES, case_sensitive=False),
+    default=DEFAULT_STRAIN_MODE,
+    show_default=True,
+    help=(
+        "张力判定策略: penalty=超阈值只用修正后亲和力惩罚、仅超硬上限才否决 (默认), "
+        "veto=P0 行为 (超阈值即否决)"
+    ),
+)
+@click.option(
+    "--strain-hard-cap",
+    type=click.FloatRange(min=0.1),
+    default=None,
+    help="penalty 模式的绝对否决上限 (kcal/mol)；默认 2×--strain-threshold (=16)",
+)
+@click.option(
+    "--strain-threshold-chemotype",
+    type=str,
+    default="",
+    help=(
+        '按化学型覆盖张力阈值，格式 "glycoside=20,aglycone=10" '
+        "(可选 plain/glycoside/aglycone/macrocycle；未列出的化学型回落全局阈值)"
+    ),
 )
 @click.option(
     "--tier2-ratio",
@@ -1598,7 +2082,18 @@ def screen_cli(
     box_size: str,
     tcm_mode: bool,
     anchor_residues: str,
+    anchor_mode: str,
+    anchor_typed: str,
+    enable_plip_tier3: bool,
+    plip_tier3_top_n: int | None,
     tier1_ratio: float,
+    tier1_affinity_ratio: float,
+    sile_exponent: float,
+    tier1_exhaustiveness: int | None,
+    tier1_fast: bool,
+    ecr_weights: str | None,
+    ecr_sigma: float | None,
+    ecr_sigma_fraction: float | None,
     tier2_ratio: float,
     no_tiered_funnel: bool,
     tier1_max: int,
@@ -1606,6 +2101,9 @@ def screen_cli(
     report_all: bool,
     seeds: str,
     strain_threshold: float,
+    strain_mode: str,
+    strain_hard_cap: float | None,
+    strain_threshold_chemotype: str,
     engine: str,
     cpu: int | None,
     cpu_per_job: int,
@@ -1642,10 +2140,27 @@ def screen_cli(
                 box_size_str=box_size,
                 tcm_mode=tcm_mode,
                 anchor_residues_str=anchor_residues,
+                anchor_mode=anchor_mode,
+                anchor_typed=anchor_typed,
+                enable_plip_tier3=enable_plip_tier3,
+                plip_tier3_top_n=plip_tier3_top_n,
                 tier1_ratio=tier1_ratio,
                 tier2_ratio=tier2_ratio,
+                tier1_affinity_ratio=tier1_affinity_ratio,
+                sile_exponent=sile_exponent,
+                ecr_weights=ecr_weights,
+                ecr_sigma=ecr_sigma,
+                ecr_sigma_fraction=ecr_sigma_fraction,
+                # P1-10: Tier-1 search depth.  Forwarded as given (``None`` =
+                # "not supplied") so the resolver - not click - decides the
+                # precedence between --tier1-fast and the explicit depth.
+                tier1_exhaustiveness=tier1_exhaustiveness,
+                tier1_fast=tier1_fast,
                 seeds_str=seeds,
                 strain_threshold=strain_threshold,
+                strain_mode=strain_mode,
+                strain_hard_cap_kcal=strain_hard_cap,
+                strain_threshold_overrides=strain_threshold_chemotype,
                 engine_name=engine,
                 cpu=cpu,
                 cpu_per_job=cpu_per_job,
@@ -1681,6 +2196,9 @@ def screen_cli(
             tier2_max=tier2_max,
             report_all=report_all,
             posecheck_gate=posecheck_gate,
+            strain_mode=strain_mode,
+            strain_hard_cap_kcal=strain_hard_cap,
+            strain_threshold_overrides=strain_threshold_chemotype,
             prep_workers=prep_workers,
             prep_timeout=prep_timeout,
             min_heavy=min_heavy,
@@ -1689,6 +2207,17 @@ def screen_cli(
             macrocycle_mode=macrocycle_mode,
             physiological_ph=physiological_ph,
             no_ph_correction=no_ph_correction,
+            tier1_affinity_ratio=tier1_affinity_ratio,
+            sile_exponent=sile_exponent,
+            ecr_weights=ecr_weights,
+            ecr_sigma=ecr_sigma,
+            ecr_sigma_fraction=ecr_sigma_fraction,
+            tier1_exhaustiveness=tier1_exhaustiveness,
+            tier1_fast=tier1_fast,
+            anchor_mode=anchor_mode,
+            anchor_typed=anchor_typed,
+            enable_plip_tier3=enable_plip_tier3,
+            plip_tier3_top_n=plip_tier3_top_n,
         )
         if rc != 0:
             sys.exit(rc)

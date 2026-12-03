@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def _default_cpu() -> int:
@@ -546,6 +548,188 @@ class EnvFingerprint(BaseModel):
 # HTVS: Hierarchical Virtual Screening & Rigor Models
 # ---------------------------------------------------------------------------
 
+#: Chemotypes a per-chemotype strain threshold may be defined for.  Must stay in
+#: sync with ``dockstudio.core.screen_runner.CHEMOTYPE_ORDER`` (asserted by
+#: ``tests/test_p1_strain_tiering.py``): a key the classifier never emits would be
+#: a silent no-op override, and an emitted chemotype the config rejects could not
+#: be tuned at all.
+STRAIN_CHEMOTYPES: tuple[str, ...] = ("plain", "glycoside", "aglycone", "macrocycle")
+
+
+#: Anchor-match semantics (P1-11).  ``contact`` is the P0 behaviour (any protein
+#: atom of the residue within 4 Å); ``hbond`` requires a PLIP/geometry hydrogen
+#: bond with the residue; ``typed`` requires the residue to carry an interaction
+#: of a specific PLIP type (``RES:CHAIN:TYPE``).
+ANCHOR_MODE_CONTACT = "contact"
+ANCHOR_MODE_HBOND = "hbond"
+ANCHOR_MODE_TYPED = "typed"
+ANCHOR_MODES: tuple[str, ...] = (ANCHOR_MODE_CONTACT, ANCHOR_MODE_HBOND, ANCHOR_MODE_TYPED)
+
+#: Allowed ``TYPE`` tokens of a typed anchor (``RES:CHAIN:TYPE``) and the
+#: interaction types that satisfy each one.  ``any`` means "any interaction type
+#: PLIP/builtin actually reports" (it is still stricter than ``contact``: a bare
+#: 4 Å approach with no detected interaction does not count).
+ANCHOR_TYPED_KINDS: tuple[str, ...] = ("hbond", "hydrophobic", "pi", "salt", "any")
+
+#: Interaction types (``Interaction.type``) that satisfy each typed anchor kind.
+ANCHOR_KIND_TO_INTERACTION_TYPES: dict[str, tuple[str, ...]] = {
+    "hbond": ("hbond",),
+    "hydrophobic": ("hydrophobic",),
+    "pi": ("pi_stacking",),
+    "salt": ("salt_bridge",),
+    "any": (
+        "hbond",
+        "hydrophobic",
+        "pi_stacking",
+        "salt_bridge",
+        "halogen",
+        "halogen_bond",
+        "water_bridge",
+        "metal_complex",
+    ),
+}
+
+
+#: Tier-1 search depth presets (P1-10).  ``TIER1_EXHAUSTIVENESS_FAST`` is the
+#: *pre-P1 constant* - what two hard-coded ``DockParams(exhaustiveness=4)`` sites
+#: used to produce - and ``--tier1-fast`` pins the depth back to it.
+#:
+#: ``TIER1_EXHAUSTIVENESS_DEFAULT`` is the resolver's answer when the caller
+#: supplied no depth at all.  It lives here (not in the CLI) so the *config*, the
+#: CLI resolver and the docs read the same number: a default that differs between
+#: "constructed programmatically" and "constructed by the command line" is how the
+#: same command ends up meaning two things.
+#:
+#: Measured value, not a preference: on the Tesla P4 (500-molecule paired sample,
+#: real Uni-Dock via the production ``_run_tier1`` path) ``exhaustiveness=8`` maps
+#: to ``--search_mode balance`` (~384 evaluations / 40 MC steps) and costs about
+#: three times the wall clock per molecule of the ``fast`` pass, while shifting the
+#: Tier-1 ranking only marginally.  See
+#: ``docs/bench/2026-12-02-tier1-depth-results.json``.  The plan's rule was "flip
+#: the default to 8 unless the GPU measurement exceeds budget"; it did, so the
+#: default stays 4 and 8 remains an explicit opt-in.
+TIER1_EXHAUSTIVENESS_FAST = 4
+TIER1_EXHAUSTIVENESS_DEFAULT = 4
+
+
+#: Three-letter amino-acid residue names a typed anchor may declare.  Kept in
+#: ``models`` (not in the CLI) so the parsing-time validator and any programmatic
+#: caller reject the same set.  Includes the standard 20 plus the common
+#: protonation/tautomer variants DockStudio prepares (HID/HIE/HIP/CYX/ASH/GLH/LYN)
+#: and water/ion placeholders a pocket definition may legitimately name.
+STANDARD_RESIDUE_NAMES: tuple[str, ...] = (
+    "ALA",
+    "ARG",
+    "ASN",
+    "ASP",
+    "CYS",
+    "GLN",
+    "GLU",
+    "GLY",
+    "HIS",
+    "ILE",
+    "LEU",
+    "LYS",
+    "MET",
+    "PHE",
+    "PRO",
+    "SER",
+    "THR",
+    "TRP",
+    "TYR",
+    "VAL",
+    # protonation / tautomer variants produced by receptor preparation
+    "HID",
+    "HIE",
+    "HIP",
+    "CYX",
+    "ASH",
+    "GLH",
+    "LYN",
+    # non-standard but common in prepared pockets
+    "MSE",
+    "SEC",
+    "PYL",
+    "UNK",
+    "HOH",
+    "WAT",
+)
+
+
+def parse_typed_anchor(spec: str) -> tuple[str, str, str]:
+    """Parse one typed anchor ``RES:CHAIN:TYPE`` into ``(residue_label, chain, kind)``.
+
+    ``residue_label`` is the canonical ``RES<num>:CHAIN`` form used by
+    ``Interaction.residue`` and by the P0 contact matcher (e.g. ``GLU179:A``).
+
+    Validation is deliberately **strict and at parse time** (P1-11 contract):
+    a typo in a residue name or an unknown PLIP type must fail when the command
+    line is parsed, never reach a run that then silently matches nothing.  The
+    accepted grammar is exactly ``RES:CHAIN:TYPE`` where
+
+    * ``RES`` is one or more letters followed by a residue number
+      (``GLU179``, ``ASP25``); case-insensitive, normalised to upper case;
+    * ``CHAIN`` is a single alphanumeric character (``A``, ``B``, ``1``);
+      use ``_`` for a chain-less receptor;
+    * ``TYPE`` is one of :data:`ANCHOR_TYPED_KINDS`.
+    """
+    text = str(spec or "").strip()
+    if not text:
+        raise ValueError("typed anchor must not be empty")
+    parts = text.split(":")
+    if len(parts) != 3:
+        raise ValueError(
+            f"typed anchor must be RES:CHAIN:TYPE (e.g. 'GLU179:A:hbond'), got {spec!r}"
+        )
+    res_raw, chain_raw, kind_raw = (p.strip() for p in parts)
+    if not res_raw or not chain_raw or not kind_raw:
+        raise ValueError(f"typed anchor has an empty field: RES:CHAIN:TYPE expected, got {spec!r}")
+    # Residue: letters followed by digits, optional insertion code letter.
+    match = re.fullmatch(r"([A-Za-z]{2,4})(\d+)([A-Za-z]?)", res_raw)
+    if match is None:
+        raise ValueError(f"invalid residue {res_raw!r} in typed anchor; expected e.g. 'GLU179'")
+    name = match.group(1).upper()
+    number = match.group(2)
+    insertion = match.group(3).upper()
+    if name not in STANDARD_RESIDUE_NAMES:
+        raise ValueError(
+            f"unknown residue {name!r} in typed anchor; expected a standard residue name "
+            f"(e.g. ALA, ARG, ASP, GLU, HIS, HID, HIE, HIP, LYS, MET, PHE, SER, THR, TYR)"
+        )
+    if len(chain_raw) != 1 or not (chain_raw.isalnum() or chain_raw == "_"):
+        raise ValueError(
+            f"invalid chain {chain_raw!r} in typed anchor; expected one alphanumeric "
+            "character or '_' for a chain-less receptor"
+        )
+    kind = kind_raw.lower()
+    if kind not in ANCHOR_TYPED_KINDS:
+        raise ValueError(
+            f"unknown typed-anchor type {kind_raw!r}; expected one of {ANCHOR_TYPED_KINDS}"
+        )
+    label = f"{name}{number}{insertion}:{chain_raw.upper()}"
+    return label, chain_raw.upper(), kind
+
+
+def parse_typed_anchors(specs: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Normalise a typed-anchor spec (comma list or sequence) to canonical strings.
+
+    Each entry round-trips through :func:`parse_typed_anchor`; the result is
+    ``["GLU179:A:hbond", ...]`` so the config carries exactly what the matcher
+    reads and the CSV/audit trail shows the parsed form rather than raw input.
+    """
+    if specs is None:
+        return []
+    chunks: list[str] = []
+    if isinstance(specs, str):
+        chunks = [c.strip() for c in specs.replace(";", ",").split(",") if c.strip()]
+    else:
+        chunks = [str(c).strip() for c in specs if str(c).strip()]
+    normalised: list[str] = []
+    for chunk in chunks:
+        label, _chain, kind = parse_typed_anchor(chunk)
+        normalised.append(f"{label}:{kind}")
+    return normalised
+
 
 class ScreeningConfig(BaseModel):
     """三级漏斗高通量虚拟筛选配置。"""
@@ -557,14 +741,138 @@ class ScreeningConfig(BaseModel):
     tcm_deglycosylation: bool = True  # 自动衍生中药苷元同屏比对
     enable_tiered_funnel: bool = True  # 启用 Tier1 -> Tier2 -> Tier3 级联漏斗
     tier1_keep_ratio: float = 0.15  # Tier 1 晋级比例 (按 SILE 排序)
+    #: P1-9 dual-track promotion: the second half of ``SILE Top X% ∪ Affinity Top
+    #: Y%``.  Pure SILE is size-biased (``-dG / N_heavy^0.3``), so a 420-550 Da
+    #: kinase-sized inhibitor loses to a small fragment even when its binding
+    #: energy is far better.  The union restores those molecules without giving
+    #: up the efficiency signal.  Set to ``0.0`` to reproduce the pre-P1
+    #: single-track SILE-only cut-off exactly.
+    tier1_affinity_ratio: float = 0.15
+    #: Size-correction exponent of SILE (P1-9, ``--sile-exponent``).  0.3 is the
+    #: historical value and stays the default; it is exposed so a project can
+    #: retune the size bias without patching the scorer.
+    sile_exponent: float = 0.3
     tier1_max_candidates: int = 1000  # Tier 1 最多保留数
+    #: Tier-1 **search depth** (P1-10, plan §P1-10).  The cheap HTVS pass used to
+    #: hard-code ``DockParams(exhaustiveness=4)`` in ``_run_tier1_workers`` /
+    #: ``_run_tier1_batch``; on Uni-Dock that maps to ``--search_mode fast``
+    #: (exh 128 / max_step 20 internally).  ``8`` maps to ``balance`` (exh 384 /
+    #: max_step 40) and costs ~3x the GPU time per molecule - see
+    #: ``docs/bench/2026-12-02-tier1-depth-results.json`` for the measured
+    #: throughput on the Tesla P4 and the full-library projection.
+    #:
+    #: The default stays **4** on purpose.  The plan proposed flipping the
+    #: default to 8 and only kept 4 if the GPU measurement exceeded budget; the
+    #: measurement (500-molecule sample, real Uni-Dock) shows exh=8 is ~3x the
+    #: per-molecule cost *and* moves the ranking almost nothing (see the report),
+    #: so raising it would spend a 3x budget on a change the external ruler cannot
+    #: see.  ``--tier1-fast`` (=4) therefore remains the default, and 8 is opt-in.
+    #:
+    #: Depth is a *Tier-1 only* knob: Tier 2 (SP Balanced, 3 seeds) keeps its own
+    #: ``exhaustiveness=8`` regardless, so this cannot quietly cheapen the
+    #: confirmation pass.
+    #: See :data:`TIER1_EXHAUSTIVENESS_DEFAULT` for the value and why.
+    tier1_exhaustiveness: int = Field(default=TIER1_EXHAUSTIVENESS_DEFAULT, ge=1, le=64)
     tier2_seeds: list[int] = Field(default_factory=lambda: [42, 1024, 2026])
     tier2_keep_ratio: float = 0.02  # Tier 2 晋级比例
     tier2_max_candidates: int = 100  # Tier 2 最多保留数
     max_strain_kcal: float = 8.0  # 配体构象张力能上限
+    #: Strain tiering policy (P1-9).  ``"veto"`` is the exact P0 behaviour: a pose
+    #: whose MMFF94s strain exceeds the threshold is rejected at Tier 2 (the only
+    #: thing that made it into SILE was the strain-corrected affinity).  ``"penalty"``
+    #: (default) keeps the same strain-corrected affinity in SILE but only rejects
+    #: poses above :attr:`strain_hard_cap_kcal`, i.e. it tiers the decision instead
+    #: of vetoing at the advisory line.
+    #:
+    #: Why ``penalty`` is the default (measured, not assumed).  On the 971-candidate
+    #: tier-2 counterfactual (three Uni-Dock seeds, same engine/params as
+    #: production) 47 of 66 tier-1 glycosides were rejected as ``tier2_strain`` with
+    #: strains of 8.44-52.17 kcal/mol (median 17.02), while glycoside strain has a
+    #: median of 16.00 vs 1.57 kcal/mol for non-glycosides (10.2x) and the worst
+    #: strain among the final tier-3 top-100 was only 2.96.  MMFF94s magnitudes of
+    #: that size track size/flexibility (N_heavy ~= 31, many rotatable exocyclic
+    #: bonds), not pose absurdity, so a hard veto at 8 kcal/mol systematically
+    #: deletes a whole chemotype.
+    #:
+    #: **Counter-evidence that must not be omitted when reporting this switch:**
+    #: (a) removing the hard veto rescues exactly **one** glycoside
+    #: (``01614001_glycoside``, raw SILE 3.633 > the 3.4497 corrected-SILE cut-off);
+    #: the other seven strain-clean glycosides were already below the cut-off on raw
+    #: SILE, (b) the tier-2 dual-track counterfactual (P1-9 B) showed **zero** gain:
+    #: those 8 strain-clean glycosides enter 0 tier-3 slots under either single- or
+    #: dual-track promotion, and (c) the real tier-2 bottleneck is the SILE ranking
+    #: *after* the strain penalty (a size bias), which is a P2 decision (soft
+    #: penalty / stratification / a glycoside quota).  This option must therefore
+    #: never be advertised as "raising glycoside coverage".
+    #:
+    #: Resume semantics: a checkpoint row keeps the verdict it was *measured*
+    #: under (``is_strain_ok`` is restored verbatim).  Resuming a P0 ``veto`` run
+    #: with ``penalty`` therefore does not retroactively re-admit the molecules
+    #: that run already rejected - re-adjudicating recorded evidence silently is
+    #: exactly the kind of rewrite the audit trail exists to prevent.
+    strain_mode: Literal["veto", "penalty"] = "penalty"
+    #: Absolute rejection bound of the ``penalty`` mode (kcal/mol).  ``None`` -
+    #: the default - resolves to ``2 * max_strain_kcal`` (= 16.0 at the default
+    #: 8.0), so the advisory line and the rejection line stay coupled; set it
+    #: explicitly to decouple them.  It still rejects genuinely absurd conformers
+    #: (the glycoside tail reaches 52 kcal/mol).  Unused in ``veto`` mode.  A value
+    #: that is not finite/positive is a configuration error, not a silent fallback.
+    strain_hard_cap_kcal: float | None = None
+    #: Per-chemotype overrides of the *threshold* (kcal/mol), keyed by
+    #: :data:`STRAIN_CHEMOTYPES` (``plain`` / ``glycoside`` / ``aglycone`` /
+    #: ``macrocycle``); a chemotype without an entry falls back to the global
+    #: :attr:`max_strain_kcal`.  The override replaces the global threshold in
+    #: whichever mode is active (veto line or, scaled by the cap rule in
+    #: :meth:`strain_cap_for`, the penalty hard cap), so a project that has measured
+    #: a chemotype's own strain distribution (e.g. sugar-bearing ligands with extra
+    #: exocyclic torsions) can widen it without touching the rest of the funnel.
+    #: Empty by default *on purpose*: shipping a built-in glycoside override would
+    #: make ``veto`` stop reproducing the P0 behaviour it exists to preserve.
+    strain_thresholds_by_chemotype: dict[str, float] = Field(default_factory=dict)
     max_rmsd_seed: float = 2.0  # 跨种子构象自洽 RMSD 上限 (Å)
     max_sigma_dG: float = 0.35  # 跨种子亲和力标准差上限 (kcal/mol)
     anchor_residues: list[str] = Field(default_factory=list)  # 关键药效团锚定残基，如 ["ASP25:A"]
+    #: Anchor-match semantics (P1-11).  ``contact`` = the P0 4 Å heavy-atom
+    #: contact rule; ``hbond`` = only a hydrogen bond to the residue counts;
+    #: ``typed`` = each anchor declares ``RES:CHAIN:TYPE`` and must carry an
+    #: interaction of that PLIP type.  Anchors written in typed syntax are
+    #: normalised to their residue label for the contact/hbond fallback, so a
+    #: degraded PLIP run cannot silently turn "typed" into "contact" while still
+    #: labelling the result typed (the fallback is reported in ``Alerts``).
+    anchor_mode: Literal["contact", "hbond", "typed"] = ANCHOR_MODE_CONTACT
+    #: Typed-anchor specification (P1-11): ``["GLU179:A:hbond", "MET181:A:any"]``.
+    #: Kept separate from :attr:`anchor_residues` so the P0 field keeps its exact
+    #: documented format; ``anchor_mode="typed"`` reads this list.
+    anchor_typed: list[str] = Field(default_factory=list)
+    #: Run the isolated PLIP pass on Tier-3 candidates (P1-11).  Default **on**,
+    #: but only for the first :attr:`plip_tier3_top_n` candidates of the delivered
+    #: ranking (Top 100), because PLIP costs ~0.5-4 s per pose.  A missing/broken
+    #: PLIP installation degrades to the builtin geometry fallback and records
+    #: ``PLIP_UNAVAILABLE`` in ``Alerts``; the four ``PLIP_*`` columns stay empty
+    #: (never 0 - "not measured" must not read as "measured zero").
+    enable_plip_tier3: bool = True
+    plip_tier3_top_n: int = Field(default=100, ge=0)
+    #: ECR metric weights (P1-10), parsed from ``--ecr-weights``.  Empty = the
+    #: P0 default set ``affinity_mean=.3 / sile=.3 / cnn_score=.2 /
+    #: anchor_match_ratio=.2``.  Weights are **normalised by
+    #: :func:`dockstudio.analysis.scoring_rigor.parse_ecr_weights`**, and metrics
+    #: absent from a run (no GNINA -> no ``cnn_score``) drop out before
+    #: normalisation, so a partial pipeline never silently discounts a metric.
+    #:
+    #: ``affinity_corrected`` is accepted but not default: it is
+    #: ``ΔG_raw + 0.5*max(0, ΔE_strain-3)`` (P1-9), i.e. the strain-penalised form
+    #: of ``affinity_mean``.  Weighting both counts one binding signal twice, so the
+    #: parser warns; a run wanting the strain penalty inside ECR should replace
+    #: ``affinity_mean`` with it rather than add it.
+    ecr_weights: dict[str, float] = Field(default_factory=dict)
+    #: Explicit ECR decay scale ``sigma_r`` (``--ecr-sigma``).  ``None`` keeps the
+    #: P0 rule ``max(1.0, sigma_fraction * N)``.
+    ecr_sigma: float | None = None
+    #: The *N*-fraction behind the default sigma rule.  ``0.05`` reproduces P0
+    #: exactly.  Exposed so the external 4,580-compound benchmark can measure
+    #: whether 0.10 ranks better - **no answer is preset here**; 0.05 stays until
+    #: that measurement says otherwise.
+    ecr_sigma_fraction: float | None = None
     enable_gnina_rescore: bool = True  # 启用 GNINA CNN 正交重打分 (GPU 可用时)
     engine: str = "vina"  # 首选引擎
     cpu: int = Field(default_factory=_default_cpu)
@@ -588,6 +896,118 @@ class ScreeningConfig(BaseModel):
     #: post-processing step (that would leave a silent residue when the unlink
     #: fails and would delete a product the checkpoint already paid for).
     report_all: bool = True
+
+    # --- Strain tiering resolution (P1-9) ---------------------------------
+    @model_validator(mode="after")
+    def _resolve_strain_policy(self) -> ScreeningConfig:
+        """Materialise/validate the strain policy once, at construction time.
+
+        ``strain_hard_cap_kcal`` is stored resolved (``2 * max_strain_kcal`` when
+        the caller passed nothing) so every reader - the runner, the ledger, the
+        report - sees the same number instead of re-deriving it and disagreeing.
+        Invalid values raise: a NaN cap or a chemotype key the classifier never
+        emits would otherwise become a silent no-op in the funnel hot path.
+        """
+        if self.strain_hard_cap_kcal is None:
+            # Derived, not supplied: it inherits whatever the caller set as
+            # ``max_strain_kcal`` - including a negative "zero tolerance" value,
+            # which the CLI has always accepted (``--strain-threshold -10.0``
+            # vetoes every pose with ΔE >= 0).  Validating the *derived* number as
+            # positive would turn that documented behaviour into a config error.
+            derived = 2.0 * float(self.max_strain_kcal)
+            if not math.isfinite(derived):
+                raise ValueError(
+                    "strain_hard_cap_kcal could not be derived from max_strain_kcal="
+                    f"{self.max_strain_kcal!r}; pass strain_hard_cap_kcal explicitly"
+                )
+            self.strain_hard_cap_kcal = derived
+        else:
+            cap = float(self.strain_hard_cap_kcal)
+            # An *explicit* cap must be finite and positive: a 0/negative bound
+            # would veto every molecule, which is never what "I set a cap" means.
+            if not math.isfinite(cap) or cap <= 0.0:
+                raise ValueError(
+                    f"strain_hard_cap_kcal must be a finite positive number, got {cap!r}"
+                )
+            self.strain_hard_cap_kcal = cap
+        for chemotype, value in dict(self.strain_thresholds_by_chemotype).items():
+            key = str(chemotype)
+            if key not in STRAIN_CHEMOTYPES:
+                raise ValueError(
+                    f"strain_thresholds_by_chemotype: unknown chemotype {key!r}; "
+                    f"expected one of {STRAIN_CHEMOTYPES}"
+                )
+            try:
+                threshold = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"strain_thresholds_by_chemotype[{key!r}] must be a number, got {value!r}"
+                ) from exc
+            # Finite, but not necessarily positive: the global threshold has
+            # always accepted a negative "zero tolerance" value, so an override
+            # must be able to say the same thing for one chemotype.
+            if not math.isfinite(threshold):
+                raise ValueError(
+                    f"strain_thresholds_by_chemotype[{key!r}] must be finite, got {threshold!r}"
+                )
+            self.strain_thresholds_by_chemotype[key] = threshold
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_anchor_policy(self) -> ScreeningConfig:
+        """Validate and normalise the P1-11 anchor policy once, at construction.
+
+        * ``anchor_mode="typed"`` requires at least one typed anchor and every
+          entry must parse (unknown residue / unknown type / bad chain is an
+          error, never a silent no-match).
+        * ``anchor_mode="contact"`` keeps the P0 ``anchor_residues`` list as the
+          only source of truth; typed anchors are still validated if supplied
+          (a typo must not hide behind an inactive mode).
+        * Every typed anchor also contributes its residue label to
+          ``anchor_residues`` so the degraded (contact) path still has a defined
+          target set instead of matching nothing.
+        """
+        typed = parse_typed_anchors(self.anchor_typed)
+        if self.anchor_mode == ANCHOR_MODE_TYPED and not typed:
+            raise ValueError(
+                "anchor_mode='typed' requires at least one --anchor-typed 'RES:CHAIN:TYPE' entry"
+            )
+        self.anchor_typed = typed
+        if typed:
+            labels = [spec.rsplit(":", 1)[0] for spec in typed]
+            existing = [str(a).strip().upper() for a in self.anchor_residues if str(a).strip()]
+            for label in labels:
+                if label not in existing:
+                    existing.append(label)
+            self.anchor_residues = existing
+        return self
+
+    def strain_threshold_for(self, chemotype: str | None = None) -> float:
+        """High-strain threshold (kcal/mol) that governs ``chemotype``.
+
+        The per-chemotype override wins; otherwise the global
+        :attr:`max_strain_kcal` applies.  This is the advisory line
+        (``is_high_strain``) and, in ``veto`` mode, the rejection line.
+        """
+        override = self.strain_thresholds_by_chemotype.get(str(chemotype or ""))
+        if override is not None:
+            return float(override)
+        return float(self.max_strain_kcal)
+
+    def strain_cap_for(self, chemotype: str | None = None) -> float:
+        """Rejection hard cap (kcal/mol) used by ``penalty`` mode for ``chemotype``.
+
+        The cap is :attr:`strain_hard_cap_kcal`, but never stricter than the
+        chemotype's own threshold - otherwise a per-chemotype override that raised
+        the threshold above the global cap would be silently void for exactly the
+        chemotype it was written for.
+        """
+        base = float(
+            self.strain_hard_cap_kcal
+            if self.strain_hard_cap_kcal is not None
+            else 2.0 * float(self.max_strain_kcal)
+        )
+        return max(base, self.strain_threshold_for(chemotype))
 
 
 class ScreeningCandidateRow(BaseModel):
@@ -620,6 +1040,36 @@ class ScreeningCandidateRow(BaseModel):
     is_cluster_rep: bool = False  # 是否为该骨架簇代表分子
     best_pose_path: str | None = None  # 真实最优对接构象文件绝对路径 (交付 poses/ 时使用)
     alerts: list[str] = Field(default_factory=list)  # PAINS / 中药假阳性警示标签
+    # --- P1-8 dual-track ranking (all Optional/defaulted: old checkpoints load unchanged) ---
+    #: 排名分轨：原始/立体异构体走 ``parent``，TCM 水解衍生的苷元走 ``aglycone``。
+    #: 两轨在 ``Rank_By_Affinity`` / ``Rank_By_ECR`` 上**各自**从 1 开始编号，
+    #: 这样"苷元与母体同榜"不会因为苷元数量多而挤占母体的榜内位次。
+    track: Literal["parent", "aglycone"] = "parent"
+    #: 本轨内按 ``affinity_mean``（越低越好，仅物理可用的负值）的 1-based 名次；0 = 未排名。
+    rank_by_affinity: int = 0
+    #: 本轨内按 ECR 复合分（``ecr_score`` 越高越好）的 1-based 名次；0 = 未排名。
+    rank_by_ecr: int = 0
+    #: PAINS/Brenk/TCM 结构性警示为 0 时才是 clean；``None`` = 旧 checkpoint 未记录，
+    #: 导出时由 ``alerts`` 兜底推断（P1-12 的簇代表选择也复用同一判定）。
+    pains_clean: bool | None = None
+    #: 该骨架簇内被推举的"干净代表"（P1-12 实现选择逻辑；P1-8 先交付列）。
+    is_clean_cluster_rep: bool = False
+    # --- P1-11 PLIP typed interaction columns (filled by the Tier-3 PLIP pass) ---
+    plip_hbonds: int | None = None
+    plip_anchor_hbonds: int | None = None
+    plip_hydrophobic: int | None = None
+    plip_pi_salt_bridge: int | None = None
+
+    def model_post_init(self, __context: Any, /) -> None:
+        """Derive ``track`` from ``derivative_type`` (single source of truth).
+
+        ``track`` is deliberately *not* independently settable: a row whose
+        ``derivative_type`` says ``aglycone`` but whose ``track`` says ``parent``
+        would silently double-count one molecule in the parent leaderboard.  The
+        only aglycone track is the TCM-derived ``aglycone`` derivative type;
+        ``original``/``stereoisomer`` rows belong to the parent track.
+        """
+        self.track = "aglycone" if self.derivative_type == "aglycone" else "parent"
 
 
 class ScreeningFunnelReport(BaseModel):

@@ -1,0 +1,161 @@
+{
+ "meta": {
+  "task": "P1-10 / t6 Tier-1 search depth on GPU",
+  "host": "kui-server (Tesla P4, 8192 MiB, driver 580.178.04, sm_61 custom-built Uni-Dock)",
+  "engine": {
+   "name": "unidock",
+   "version": "1.2.0"
+  },
+  "date": "2026-12-02",
+  "sample": "500 of the 6,489-molecule external-ruler universe, random.Random(42).sample, deterministic",
+  "sample_n": 500,
+  "universe_n": 6489,
+  "design": "paired: same prepared PDBQT reused across 4 runs; each arm run twice, interleaved A1-B1-A2-B2",
+  "code_path": "production ScreeningRunner._run_tier1 -> _tier1_dock_params -> UniDockEngine.dock_batch",
+  "timing_split": "gpu_batch_* measures UniDockEngine.dock_batch only (the depth-sensitive part); routed_vina_* is the 14/500 serial Vina residue kept separate"
+ },
+ "search_mode_map": {
+  "4": "fast",
+  "8": "balance"
+ },
+ "runs": {
+  "fast_exh4_r1": {
+   "arm": "fast_exh4",
+   "exhaustiveness": 4,
+   "round": 1,
+   "order": 1,
+   "n": 500,
+   "n_ok": 500,
+   "wall_s": 519.59,
+   "per_mol_s": 1.0392,
+   "gpu_batch_s": 128.73,
+   "gpu_batch_per_mol_s": 0.2649,
+   "gpu_ligands": 486,
+   "routed_ligands": 14,
+   "routed_vina_s": 390.86,
+   "search_mode": "fast"
+  },
+  "balance_exh8_r1": {
+   "arm": "balance_exh8",
+   "exhaustiveness": 8,
+   "round": 1,
+   "order": 2,
+   "n": 500,
+   "n_ok": 500,
+   "wall_s": 1173.3,
+   "per_mol_s": 2.3466,
+   "gpu_batch_s": 429.16,
+   "gpu_batch_per_mol_s": 0.8831,
+   "gpu_ligands": 486,
+   "routed_ligands": 14,
+   "routed_vina_s": 744.13,
+   "search_mode": "balance"
+  },
+  "fast_exh4_r2": {
+   "arm": "fast_exh4",
+   "exhaustiveness": 4,
+   "round": 2,
+   "order": 3,
+   "n": 500,
+   "n_ok": 500,
+   "wall_s": 504.2,
+   "per_mol_s": 1.0084,
+   "gpu_batch_s": 118.3,
+   "gpu_batch_per_mol_s": 0.2434,
+   "gpu_ligands": 486,
+   "routed_ligands": 14,
+   "routed_vina_s": 385.9,
+   "search_mode": "fast"
+  },
+  "balance_exh8_r2": {
+   "arm": "balance_exh8",
+   "exhaustiveness": 8,
+   "round": 2,
+   "order": 4,
+   "n": 500,
+   "n_ok": 500,
+   "wall_s": 1175.48,
+   "per_mol_s": 2.351,
+   "gpu_batch_s": 432.54,
+   "gpu_batch_per_mol_s": 0.89,
+   "gpu_ligands": 486,
+   "routed_ligands": 14,
+   "routed_vina_s": 742.93,
+   "search_mode": "balance"
+  }
+ },
+ "comparisons": [
+  {
+   "pair": [
+    "fast_exh4_r1",
+    "balance_exh8_r1"
+   ],
+   "n_paired": 500,
+   "spearman": 0.9615,
+   "median_delta_a_minus_b": 0.0465,
+   "mean_delta": 0.1686,
+   "mean_abs_delta": 0.2168,
+   "p90_abs_delta": 0.575,
+   "max_abs_delta": 2.436,
+   "identical": 9,
+   "top20_overlap": 11,
+   "top50_overlap": 34,
+   "a_better_count": 139,
+   "b_better_count": 352
+  },
+  {
+   "pair": [
+    "fast_exh4_r2",
+    "balance_exh8_r2"
+   ],
+   "n_paired": 500,
+   "spearman": 0.9623,
+   "median_delta_a_minus_b": 0.048,
+   "mean_delta": 0.1832,
+   "mean_abs_delta": 0.2257,
+   "p90_abs_delta": 0.631,
+   "max_abs_delta": 2.575,
+   "identical": 9,
+   "top20_overlap": 12,
+   "top50_overlap": 39,
+   "a_better_count": 121,
+   "b_better_count": 370
+  },
+  {
+   "pair": [
+    "fast_exh4_r1",
+    "fast_exh4_r2"
+   ],
+   "n_paired": 500,
+   "spearman": 0.9658,
+   "median_delta_a_minus_b": 0.0,
+   "mean_delta": -0.014,
+   "mean_abs_delta": 0.1755,
+   "p90_abs_delta": 0.488,
+   "max_abs_delta": 2.688,
+   "identical": 55,
+   "top20_overlap": 15,
+   "top50_overlap": 42,
+   "a_better_count": 220,
+   "b_better_count": 225
+  },
+  {
+   "pair": [
+    "balance_exh8_r1",
+    "balance_exh8_r2"
+   ],
+   "n_paired": 500,
+   "spearman": 0.9901,
+   "median_delta_a_minus_b": 0.0,
+   "mean_delta": 0.0007,
+   "mean_abs_delta": 0.0828,
+   "p90_abs_delta": 0.215,
+   "max_abs_delta": 1.614,
+   "identical": 51,
+   "top20_overlap": 17,
+   "top50_overlap": 45,
+   "a_better_count": 211,
+   "b_better_count": 238
+  }
+ ]
+}

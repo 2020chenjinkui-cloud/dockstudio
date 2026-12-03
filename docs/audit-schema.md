@@ -143,7 +143,7 @@ audit.zip
 
 `N_Eliminated` 对账必须使用 checkpoint 加 `_eliminated_by` 状态或 `eliminated.jsonl`。直接调用导出函数而不传 `eliminated_by` 会得到 0，**不代表历史淘汰真的为 0**。
 
-### 5.4 `eliminated.jsonl`：八值词表、失败原因与 resume
+### 5.4 `eliminated.jsonl`：九值词表、失败原因与 resume
 
 每行一个 JSON 对象：
 
@@ -154,14 +154,15 @@ audit.zip
 | 字段 | 语义 |
 | :--- | :--- |
 | `ligand_id` | 字符串配体 ID。 |
-| `eliminated_by` | 只能取下面八值之一。 |
+| `eliminated_by` | 只能取下面九值之一（`tier1_sile` 为只读兼容旧账本）。 |
 | `detail` | 原因明细；可含 `tier`、`reason`、`alert` 等。 |
 | `timestamp` | ISO8601 UTC 时间。 |
 
 | `eliminated_by` | 含义 / 典型明细 |
 | :--- | :--- |
-| `tier1_sile` | tier-1 SILE 排名淘汰。 |
-| `tier2_strain` | tier-2 张力能阈值淘汰。 |
+| `tier1_cutoff` | tier-1 晋级裁剪淘汰（P1-9 起为默认写入值）。晋级集合是 `SILE Top X% ∪ Affinity Top Y%` 的并集再受 `tier1_max_candidates` 封顶，因此淘汰原因不再只指向单一指标。明细写 `sile_rank`、`affinity_rank`、`kept_sile`、`kept_affinity`、`n_union`、`n_valid`、`kept`，必要时还有 `capped_by`。 |
+| `tier1_sile` | **只读兼容**：P0 账本用它记录所有 tier-1 裁剪。P1-9 起不再写入（改用 `tier1_cutoff`），但必须仍能加载，否则旧 `eliminated.jsonl` 在 resume 时会被整行丢弃、历史淘汰原因凭空消失。 |
+| `tier2_strain` | tier-2 张力能淘汰。明细必须能自证**是哪条线否掉了它**：`strain_mode`（`veto`/`penalty`）、`strain_threshold`（该化学型生效的告警阈值）、`strain_hard_cap`（该化学型生效的否决上限）、`chemotype`、`reason`（`strain_above_threshold` / `strain_above_hard_cap`），并保留 P0 的 `strain_energy`、`affinity_corrected`、`max_strain_kcal`。见 §5.11。 |
 | `tier2_convergence` | tier-2 多 seed 收敛判定失败。 |
 | `tier2_ratio` | tier-2 比例 / 上限裁剪。 |
 | `dock_failed` | 对接失败、哨兵、缺姿态，或正亲和力；正值明细 `reason="unphysical_positive"`。它单独计入 `n_dock_failed`，不是普通漏斗淘汰。 |
@@ -169,7 +170,7 @@ audit.zip
 | `posecheck_unavailable` | 姿态无法测量：文件缺失、解析 / 还原失败、零构象、`check_pose` 异常等。与“已测得键长失败”严格区分。 |
 | `prep_timeout` | Stage 2 单分子 3D 构象生成超时，由 watchdog 终止；不是化学制备失败。 |
 
-`FUNNEL_ELIMINATED_BY` 是上述八值减去 `dock_failed`。`posecheck_gate` 默认 `error`：`posecheck_bond_length` 与 `posecheck_unavailable` 都阻断，候选不进 Tier 3 / 最终表，并写账本；`warn` 只写 `Alerts` 不拦截。其他 PoseBusters 规则仍为告警。空姿态、零构象、resume 时姿态文件缺失均不得静默放行。
+`FUNNEL_ELIMINATED_BY` 是上述九值减去 `dock_failed`。`posecheck_gate` 默认 `error`：`posecheck_bond_length` 与 `posecheck_unavailable` 都阻断，候选不进 Tier 3 / 最终表，并写账本；`warn` 只写 `Alerts` 不拦截。其他 PoseBusters 规则仍为告警。空姿态、零构象、resume 时姿态文件缺失均不得静默放行。
 
 **resume 规则**：`run()` 从 `eliminated.jsonl` 读取历史映射并恢复到 `_eliminated_by`，**首条有效记录优先**；同一配体的后续重复记录不覆盖原原因。坏行、缺字段行、未知 `eliminated_by` 行会 warning 后跳过，不能让审计文件破坏运行，也不能擅自扩充词表。账本不进入 checkpoint 的 `by_id`。因此 resume 后 `funnel_by_chemotype.csv` 的 `N_Eliminated` 不会因只读取分数 checkpoint 而丢失。
 
@@ -282,7 +283,7 @@ CLI `--physiological-ph` 默认 `7.4`；`--no-ph-correction` 优先并传 `None`
 
 1. `full_library_scores.csv` 数据行数等于 checkpoint 的 tier-1 记录数；ID 按字符串回读不变形，数值列保持定点可解析数值。
 2. 正亲和力行全部为 `Status=dock_failed` / `eliminated_by=dock_failed`，不得再出现 `unphysical_positive` 状态，也不得进入收敛或 SILE 排名。
-3. 每条实际淘汰均有八值词表内的 `eliminated_by`；resume 后历史原因与 `N_Eliminated` 不丢失，未知词条不能静默纳入。
+3. 每条实际淘汰均有九值词表内的 `eliminated_by`；resume 后历史原因与 `N_Eliminated` 不丢失，未知词条不能静默纳入。旧账本里的 `tier1_sile` 必须仍被接受。
 4. `funnel_by_chemotype.csv` 四类恒在，数量与留存率可由 checkpoint、最终候选集和淘汰账本复算；不能把未传淘汰映射得到的 0 当成真实值。
 5. `prep_timeout` 与 `prep_failed` 分桶，T5 质量守恒包含 `prep_timeout`；manifest 如实记录 watchdog 是否启用。
 6. `conf.txt` 的 `macrocycle_mode` 与 checkpoint 中每配体的 `routed_engine/is_macrocycle/requires_vina/separate_macrocycle_accounting` 一致；7–11 元环含伪原子时正确走 Vina。
@@ -290,3 +291,367 @@ CLI `--physiological-ph` 默认 `7.4`；`--no-ph-correction` 优先并传 `None`
 8. pH 为有限 `[0,14]` 数值或显式 `null`；`qc_profile` 的 pH / 净电荷 / 变更明细可追溯，PDBQT 中的形式电荷与该模型一致。
 9. 共享苷元只占一个候选席位，但全部母体 ID / 名称在四份持久化视图中一致。
 10. `export_status.json` 如实记录导出结果；全库表失败使交付失败，不能以“目录存在”或“进程退出码 0”代替产物验收。
+11. 张力判定可自证：每条 `tier2_strain` 明细都带 `strain_mode` / `strain_threshold` / `strain_hard_cap` / `chemotype` / `reason`；`veto` 运行不得被 `strain_hard_cap_kcal` 放宽，`penalty` 运行的 SILE 必须用 `affinity_corrected`（见 §5.11）。
+12. Tier-1 搜索深度可自证：`conf.txt` 写 `tier1_exhaustiveness = <n>`，且 `exhaustiveness = 8`（Tier-3 复算参数）不被它改写；`--tier1-fast` 与 `--tier1-exhaustiveness 4` 产生同一份检出（见 §5.12）。
+13. PLIP 与 typed 锚点可自证：`--anchor-typed` 的非法残基/类型在解析期报错；`conf.txt` 写 `anchor_mode` / `anchor_typed` / `enable_plip_tier3` / `plip_tier3_top_n`；PLIP 不可用时 `Alerts` 含 `PLIP_UNAVAILABLE`（语义模式另含 `ANCHOR_MODE_DEGRADED`），且 `PLIP_*` 四列为**空**而非 0；正常 PLIP 运行时四列为整数（见 §5.13）。
+
+### 5.11 张力分层：`veto` / `penalty`、硬上限与化学型阈值（P1-9）
+
+P0 只有一条线：`ΔE_strain > max_strain_kcal`（默认 8.0）即否决。P1-9 把它拆成「告警阈值」与「否决上限」两级，由 `ScreeningConfig.strain_mode` 选择是否两级生效。
+
+| 配置 | 语义 |
+| :--- | :--- |
+| `strain_mode` | `Literal["veto", "penalty"]`，默认 **`penalty`**。`veto` = P0 行为；`penalty` = 阈值线内照常，阈值线到硬上限之间**保留但用 `ΔG_corr` 参与 SILE 排序**，只有超硬上限才否决。非法值在 Pydantic `Literal` 处是配置错误；`analysis.scoring_rigor.resolve_strain_mode` 对无法解析的值 fail-safe 到 `veto`（只会更严，不会静默放宽）。 |
+| `strain_hard_cap_kcal` | `penalty` 的绝对否决上限（kcal/mol）。`None` = `2 × max_strain_kcal`（默认 8.0 → **16.0**），在构造时解析成具体数值并落库，不做「每处读者各自重算」。非有限 / 非正数是配置错误。`veto` 下不生效，`StrainVerdict.hard_cap` 折回阈值，账本因此记录**实际生效**的线而不是配置里那个没被用到的数。 |
+| `strain_thresholds_by_chemotype` | 按化学型覆盖**阈值**（`plain` / `glycoside` / `aglycone` / `macrocycle`，键集与 `classify_chemotype` 的输出一致）。未列出的化学型回落全局 `max_strain_kcal`。覆盖值在该化学型下同时抬高 `strain_cap_for()` 的下限，否则一条 20 的覆盖会被全局 16 的硬上限架空。键名非法或数值非有限 / 非正数都是配置错误。**默认空**：内置一个糖苷覆盖会让 `veto` 不再复现 P0 行为。 |
+
+`affinity_corrected = ΔG_raw + 0.5 × max(0, ΔE_strain − 3.0)` 在两种模式下都继续作为 SILE 的有效亲和力 —— 否则 `penalty` 等于没生效（只是把否决线推高，却没让惩罚进入排序）。
+
+**默认值依据（实测，非假设）**：971 个 tier-2 候选三 seed 重跑中，66 个 tier-1 通过糖苷有 47 个（71.2%）被 `tier2_strain` 硬否决，strain 区间 8.44–52.17（中位 17.02）；糖苷 strain 中位 16.00 vs 非糖苷 1.57 kcal/mol（10.2×），而 tier-3 最终 100 名里 strain 最大只有 2.96。该量级跟的是尺寸/柔性（N_heavy≈31、多个环外可旋转键），不是构象荒谬，所以 8 kcal/mol 一刀切在系统性删除一个化学型。
+
+**必须与默认值一起报告的反证（不得省略）**：
+
+- ⓐ 取消硬否决**只能救回 1 个**糖苷（`01614001_glycoside`，raw SILE 3.633 > corrected SILE 门槛 3.4497）；其余 7 个 strain-clean 糖苷的 raw SILE 本就低于门槛。
+- ⓑ tier-2 双轨反事实零收益：这 8 个 strain-clean 糖苷在单轨与双轨下**都进 0 个** tier-3 名额。
+- ⓒ 真正的 tier-2 瓶颈是**张力惩罚之后的 SILE 排序**（SILE 尺寸偏置，`N_heavy≈31` 需要 ΔG≈−11.4 才够），属 P2 决策（方向：张力软惩罚 / 分层，或糖苷独立配额）。
+
+因此本条**不是**「提升糖苷覆盖率」的修复，任何报告不得如此表述。
+
+候选行侧：`penalty` 下被保留但超阈值的分子在最终 `Alerts` 列写 `STRAIN_PENALIZED:` 前缀（含 `ΔE_strain`、阈值、`hard_cap`、`chemotype`），使「保留」与「干净」在交付表里不可混淆。
+
+**resume 语义**：checkpoint 逐字保留 `is_strain_ok`，即保留该分子**被测量时**的判定。用 `penalty` 续跑一个 P0 `veto` 运行**不会**追溯性地放回那些已被否决的分子 —— 不得用新策略重判已记录的证据。
+
+**反事实实测（971 个真实 tier-2 分子，`qa_p1_t5/counterfactual.log`）**：`veto`→`penalty` 使 QC 通过数 666→768，救回 102 个（糖苷 20）、丢失 0（严格单调超集）；但**交付 top-100 100/100 完全相同，糖苷在两种模式下都是 0** —— 被救回者的 corrected SILE 最高仅 2.3877，远低于门槛 3.4497。
+
+### 5.12 Tier 1 搜索深度：`--tier1-exhaustiveness` / `--tier1-fast`（P1-10）
+
+P0 把 Tier-1 的搜索深度硬编码在两处（CPU worker 池与 GPU 批量路径各一个
+`DockParams(exhaustiveness=4, num_modes=1)`），所以「第一次粗筛到底跑多深」既不可配置、
+也无法从交付包里回答。P1-10 把它变成一个一等配置项，同时给出实测依据决定默认值。
+
+| 配置 | 语义 |
+| :--- | :--- |
+| `ScreeningConfig.tier1_exhaustiveness` | Tier-1 搜索深度，`1..64`，默认 **4**。CPU 与 GPU 两条路径都从 `ScreeningRunner._tier1_dock_params()` 取，不再各自硬编码。`num_modes=1` 固定（Tier 1 只要最优姿态；要 9 个姿态的是 Tier 2）。 |
+| `--tier1-exhaustiveness` | CLI 同名开关；**未给出时保持 `None`** 一直传到解析器，使「显式 4」与「没给」可区分。 |
+| `--tier1-fast` | `= --tier1-exhaustiveness 4` 的别名，供百万级库一键退回快速档。**优先级高于显式深度**：`fast` 永远意味着便宜档，否则同一行命令会因参数顺序不同而含义不同。 |
+| 默认值单一来源 | `models.TIER1_EXHAUSTIVENESS_DEFAULT`（= `4`）同时供 `ScreeningConfig` 默认值与 CLI 解析器使用。「命令行不给深度」与「程序化构造配置」必须得到同一个数，否则同一条命令在两种入口下含义不同。 |
+| 引擎映射 | `engines/unidock.py::search_mode_for_exhaustiveness()`：`<=4 → fast`（Uni-Dock 内部 exh=128 / max_step=20）、`5..16 → balance`（384 / 40）、`>16 → detail`（512 / 40）。单一实现同时供单配体与批量两个命令构造器使用。 |
+
+**为什么默认仍是 4（实测，非拍板）**：计划要求的判据是「在 GPU 上实测 exh=4 与 exh=8 的吞吐，8 超预算则保留 4」。实测见 `docs/bench/2026-12-02-tier1-depth-results.json`（Tesla P4，500 分子确定性抽样，走生产 `_run_tier1`，配对设计、每臂两轮）：exh=8 的单分子墙钟约为 exh=4 的 3 倍，而两臂排名的 Spearman / Top-N 重叠几乎不动（数字见该 JSON 与本任务交付报告）。**用 3 倍预算换一个外部标尺看不见的变化，不构成改默认的理由**，因此默认保持 4，8 作为可选档。
+
+**与 Tier-2 / 交付参数的隔离（三条不变量）**：
+
+1. Tier-2 的 `exhaustiveness=8`（SP Balanced、三 seed）**不受**本开关影响 —— 粗筛变便宜不能连带把确认档也变便宜。测试 `test_tier2_depth_is_independent_of_tier1` 钉死。
+2. `conf.txt` 的 `exhaustiveness = 8` 是 **Tier-3 / `/verify` T2 复算**用的参数，**必须继续是 8**；Tier-1 深度另写一行：
+   `tier1_exhaustiveness = 4`。旧解析器宽松，多这一行不影响任何已知键。
+3. 没有该字段的旧 `ScreeningConfig`（P0 时代对象 / 续跑）回落 **4**，绝不回落 `None`（那会把 `None` 交给 `--exhaustiveness`）；越界值被夹到 `[1,64]` 而不是被转发。
+
+**为什么必须落进 `conf.txt` 而不是只写日志**：两份交付包若 Tier-1 深度不同，它们的漏斗精度不可直接比较；交付物自己必须能回答「这一份的第一次筛选有多深」，否则事后审计只能靠猜。
+
+### 5.13 PLIP 接入 Tier 3 与 typed 锚点（P1-11）
+
+P0 的 `anchor_match_ratio` 只有一种语义：**任意蛋白重原子距任意配体重原子 ≤ 4 Å 即算命中**。这个规则会
+把「4 Å 疏水擦边球」当成锚点满足，也无法区分「碰到残基」和「与该残基形成指定类型的相互作用」。P1-11
+把锚点判定拆成三种显式语义，并在 Tier 3 对交付 Top-N 候选运行隔离 PLIP 子进程，落四列 typed 计数。
+
+| 配置 | 语义 |
+| :--- | :--- |
+| `--anchor-mode contact` | **P0 行为（默认）**：4 Å 重原子接触即命中。签名向后兼容，旧调用方（4 个位置参数）结果逐位不变。 |
+| `--anchor-mode hbond` | 锚点残基必须出现在一条 `hbond` 相互作用里才算命中；仅有 4 Å 接近**不算**。需要真实相互作用列表（PLIP 或内置几何）。 |
+| `--anchor-mode typed` | 每个锚点按 `RES:CHAIN:TYPE` 逐条判定，`TYPE ∈ hbond\|hydrophobic\|pi\|salt\|any`。`any` 仍比 contact 严格：必须有任一类型的真实相互作用，而不是裸接触。 |
+| `--anchor-typed` | typed 锚点列表，逗号/分号分隔，如 `"GLU179:A:hbond,MET181:A:any"`。**解析期**校验：非法残基名、非法 TYPE、缺链、空字段、格式不是三段式都直接 `click.BadParameter`（exit 2），不会留到运行时才发现。 |
+| `--enable-plip-tier3` / `--no-plip-tier3` | Tier 3 是否对 Top-N 候选运行 PLIP（默认**开启**）。PLIP 走 `analysis/interactions.py` 的隔离子进程 `plip_worker.py`（与 `/dock` 同一条代码路径），不共享 RDKit/OpenBabel 进程。 |
+| `--plip-tier3-top-n` | 参与 PLIP 的 Tier-3 候选数上限，默认 **100**。`0` 等价于关闭（四列留空）。PLIP 的成本必须显式有界：它是逐 pose 的独立子进程，不是可忽略的纯函数。 |
+
+**四列语义（固定契约，不得扩展解释）**：
+
+| 列 | 含义 |
+| :--- | :--- |
+| `PLIP_HBonds` | 该 pose 的**全部**氢键数量（供体两个方向都算）。 |
+| `PLIP_Anchor_HBonds` | 仅**锚点残基上**的氢键数量；锚点集合取 `ScreeningConfig.anchor_residues`（typed 锚点会自动把其残基标签并入该集合）。 |
+| `PLIP_Hydrophobic` | 疏水接触数量。 |
+| `PLIP_Pi_SaltBridge` | **π 堆积 + 盐桥合计**（一个合并计数，不是两列）。 |
+
+**降级纪律（P1-11 最关键的一条）**：
+
+1. PLIP 不可用（未安装 / `DOCKSTUDIO_NO_PLIP=1` / 无 protein PDB / 子进程失败）时，锚点判定**降级为
+   contact 4 Å 规则**，并在该候选 `Alerts` 写 `PLIP_UNAVAILABLE:<原因>`；若锚点模式是 `hbond`/`typed`，
+   再写 `ANCHOR_MODE_DEGRADED:<原因>`，明说「本次 ratio 不是 typed 语义」。
+2. 降级时 **`PLIP_*` 四列留空（`None`）而不是 0**。0 会被下游读成「测到 0 个氢键」，而事实是
+   「没有测量」。空单元格是唯一诚实的表示。
+3. 内置几何（`analysis.interactions._run_builtin`）产生的是**几何近似相互作用**，与 PLIP 不是同一测量。
+   它的结果可以用于 `hbond`/`typed` 的匹配（语义诚实），但**不会**写入 `PLIP_*` 四列（列名就是 PLIP）。
+4. 降级原因与 `anchor_mode`/`anchor_typed`/`enable_plip_tier3`/`plip_tier3_top_n` 一并写进 `conf.txt`，
+   使交付包自己能够回答「这份表为什么某些行 PLIP 列为空」。
+
+**resume 语义**：checkpoint 行逐字保留它被测量时的四列（旧 P0 checkpoint 没有这四列 → 恢复后为空）。
+续跑不会对已记录的行重新跑 PLIP，正如不会用新张力策略重判已记录的 `is_strain_ok`：新证据只能来自新的
+测量，不能靠改写旧记录产生。若需要整表 PLIP 列，请从干净目录重跑（或对交付 Top-N 单独复算）。
+
+**实跑成本（本机实测，非估计）**：`tests/fixtures/1HSG.pdb` + 5 个真实 Vina 对接（exhaustiveness=4，
+45 个 pose）走生产 `ScreeningRunner._analyse_tier3_interactions` 路径：首次调用（含 PLIP 导入/子进程冷启动）
+0.487 s，稳态中位 **0.161 s/pose**，均值 0.168 s/pose，p90 0.206 s/pose，45 pose 合计 7.58 s；按 Top-100
+投影约 **16.8 s**，与计划「约 30–60 s」同量级（本机为 CPU 版 PLIP，未计更复杂的受体）。完整数据见
+`qa_p1_t7/T7_DELIVERY_REPORT.md` 与 `qa_p1_t7/plip_timing.json`。
+
+**验收清单（P1-11 追加第 13 条）**：typed 解析成功/失败矩阵、contact≠typed 同姿态分数差异、PLIP 缺失降级
+路径、`PLIP_*` 降级时为空而非 0、Top ≤100 实跑耗时记录，全部有测试或日志证据。
+
+### 5.14 ECR 权重/sigma、PAINS-Clean 簇代表与覆盖度门禁（P1-12）
+
+#### 1. `--ecr-weights`：指标权重可配置且可解释
+
+`Rank` 是 ECR 复合分，不是亲和力（见 §5.10 与 README）。此前权重硬编码为
+`affinity_mean=0.3, sile=0.3, cnn_score=0.2, anchor_match_ratio=0.2`，外部 4,580 化合物标尺
+无法在不改源码的前提下检验「换一组权重是否排得更好」。
+
+`--ecr-weights "m=w,..."` 的契约：
+
+| 行为 | 规定 |
+| :--- | :--- |
+| 归一化 | 解析结果**必须**求和为 1.0；CLI 与 API 共用 `parse_ecr_weights`，不得各自归一化。 |
+| 未知指标名 | **告警后忽略**，不静默接受、也不致命。理由：项目锁定权重后若某指标改名，应被告知该权重已失效，而不是让排名被悄悄重新分配。 |
+| 负权重/非有限值 | 告警后忽略。ECR 是**基于秩**的公式，负权重会反转指标方向，该形式无法安全表达。 |
+| 空/全不可用 | 回落默认权重集。排名不得因权重拼写错误而失败。 |
+| 指标在本次运行中缺失 | 在**归一化前**剔除（例如未跑 GNINA → 无 `cnn_score`），而不是给它一个永久 0.2 的空指标。 |
+| `affinity_corrected` | **支持但不默认**。它是 `ΔG_raw + 0.5·max(0, ΔE_strain−3)`，即 `affinity_mean` 的张力惩罚形态；同时计入两者等于把同一结合信号算两遍，解析器会告警。想要 ECR 内含张力惩罚，应**替换**而非叠加。 |
+
+#### 2. `--ecr-sigma` / `--ecr-sigma-fraction`：衰减尺度暴露但不预设答案
+
+默认仍是 P0 的 `sigma_r = max(1.0, 0.05·N)`。本任务**不**声称 `0.10·N` 更好：
+是否调整由外部标尺实测决定，`ecr_sigma_fraction` 只是把该实验变成可复现的一次运行。
+显式 `--ecr-sigma` 优先于系数规则；非法值（≤0、NaN、inf）回落默认规则。
+
+#### 3. 降级锚点行不得计入 anchor 权重（P1-11 交叉约束）
+
+`anchor_match_ratio` 在 `typed`/`hbond` 模式下若 PLIP 缺失，会降级为 P0 的 4 Å 接触判定，
+并在 `Alerts` 写 `ANCHOR_MODE_DEGRADED`。此时该比值**不是** typed 语义——它回答的是另一个问题。
+若照常计入 `anchor_match_ratio` 权重，一次失败的 PLIP 运行会因为这个"看起来很好"的接触比值而
+在它根本没测到的指标上胜出。
+
+**选择（b）**：仅对**非降级**行使用 anchor 权重；降级行的该指标视为**缺失**（只在这一指标上取最差秩，
+其余指标照常参与）。理由：这不改变任何一轮正常 typed 运行的公式（无降级行时行为与 P0 逐位相同），
+且不需要把 `anchor_mode` 塞进 ECR 的函数签名——降级事实已经由 `Alerts` 自证，ECR 只需要读它。
+若全部候选都降级，该指标整体不可用，ECR 回落到其余指标，不会崩溃。
+
+#### 4. `PLIP_*` 四列与 ECR 无关
+
+`PLIP_HBonds` / `PLIP_Anchor_HBonds` / `PLIP_Hydrophobic` / `PLIP_Pi_SaltBridge` 的 `None`
+是**未测量**。它们不在 `ECR_METRIC_ALIASES` 内，`parse_ecr_weights` 会拒绝这些名字，
+因此未测量的计数**不可能**以 0 的身份进入复合分。
+
+#### 5. `Is_Cluster_Rep` / `Is_Clean_Cluster_Rep`：两个不同的问题
+
+| 列 | 语义 | 是否变化 |
+| :--- | :--- | :--- |
+| `Is_Cluster_Rep` | 该骨架簇内 **ECR 最高**的成员，与化学无关。每个簇**恒有且仅有一个**，下游数簇的代码不受影响。 | **不变（P0 语义）** |
+| `Is_Clean_Cluster_Rep` | 该簇内**PAINS-clean 成员中**最优者。 | 新增 |
+
+- `pains_clean is None`（未做 PAINS 评估，如旧 checkpoint）**不参与** clean 代表竞争：
+  一个字段的全部意义是断言"干净"，把"没测过"提升为干净是伪造结论。这类行仍可当选
+  `Is_Cluster_Rep`。
+- 若某簇**全部成员都不干净**，默认回落为该簇最优成员（`fall_back_to_dirty=True`），
+  否则整表 clean 列会空得像功能失效。回落仍可证伪：该行自己的 `PAINS_Clean` 列为 `0`，
+  读者看到的是"最优可得，但已标记"。
+- 判定优先级：配体 `qc_profile` 优先（那是制备阶段真正跑过的评估），`Alerts` 是旧检查点的兜底；
+  已存在的判定值**永不覆盖**。
+
+#### 6. 覆盖度门禁：`funnel_by_chemotype.csv` 的 `Flag` 列
+
+MKK4 交付丢失了整个化学型（糖苷 0/100），而唯一痕迹是留存率列里的一个 `0.0000`——
+读者必须自己注意到它"和其他行不一样"。门禁把它变成显式标记。
+
+某化学型某层的**层输入**取上一层存活数（tier-1 的层输入为 `N_Input`），当
+
+```
+retention < 5%  且  层输入 >= 30
+```
+
+时该层判定为低覆盖，写 `Flag=COVERAGE_LOW` 并 `log.warning`。两个条件都必要：
+
+- 只留比率：小化学型（4 个分子存活 1 个 = 25%）会被误标；
+- 只留样本量：任何化学型都"看起来正常"。
+
+阈值以模块常量 `COVERAGE_MIN_STAGE_INPUT` / `COVERAGE_MIN_RETENTION` 暴露，便于项目引用而非重新推导。
+`delivered` 层按 `N_Input` 计算（"这个化学型整体有没有走通"），这是评审语境下"交付覆盖"的含义。
+层输入为 0 时 `retention` 为 `None`，不判定，避免虚假的 0%。
+
+**契约不变**：`Flag` 是**追加**列，P0 的 12 列名称与顺序不变；`funnel.csv` 仍是 `key,value` 两列，
+覆盖度**只**进 `funnel_by_chemotype.csv`。`N_Eliminated` 只统计 `FUNNEL_ELIMINATED_BY`
+（9 值减 `dock_failed`），`dock_failed` 有自己的列，不得重复计数。
+
+**验收清单（P1-12 追加第 14 条）**：权重归一化/未知指标忽略/全不可用回落、sigma 默认规则与显式覆盖、
+降级锚点行不得在 anchor 指标上胜出、`PLIP_*` 的 `None` 不入 ECR、clean 代表在「有干净成员/全脏/
+未评估」三情形下的选择、覆盖度边界（层输入 29 与 30、留存 4.9% 与 5.1%），全部有测试。
+
+---
+
+## 六、P1 排名、张力、锚点与覆盖度审计扩展（P1-8..P1-12）
+
+> 本节是 **P1 交付包的汇总索引与边界声明**，只追加，不修改第五节的任何历史定义。§5.11–§5.14 是各任务自己写入的细节章节；本节把它们与 P1-8（导出层）合并成一张可对账的表，并集中写明**五个必须与结论同读的边界**。
+> 文中所有常量均逐字取自当前代码（`models.py` / `core/screen_runner.py` / `analysis/scoring_rigor.py` / `engines/unidock.py`）。
+
+### 6.1 `screening_results.csv` 的 P1 列与序列化契约（P1-8）
+
+列清单的唯一来源是 `screen_runner.SCREENING_RESULTS_CSV_COLUMNS`，共 **35 列**：前 **26 列**是 P0 原列且**名称与顺序不变**，P1 列**全部追加在尾部**。
+
+| P1 追加列 | 类型 / 取值 | 含义与约束 |
+| :--- | :--- | :--- |
+| `Track` | `parent` \| `aglycone` | 由 `derivative_type` 唯一推导（`candidate_track()` 与 `ScreeningCandidateRow.model_post_init` 同一规则），**不可独立设置**，避免 CSV 标签与排名分区不一致。 |
+| `Rank_By_Affinity` | 正整数，`0` = 未排名 | **轨内**亲和力名次（每轨从 1 重新编号）。只有 `_affinity_is_physical()` 通过的行参与；非物理值得 `0`（"未排名"），不伪造名次。 |
+| `Rank_By_ECR` | 正整数，`0` = 未排名 | **轨内** ECR 名次，编号规则同上。 |
+| `PAINS_Clean` | **三态**：`1` / `0` / 空 | `1` 干净、`0` 命中结构警报、**空 = 未评估**。空不得被下游读成 `0`，`None` 不得参与 clean 代表竞争（见 §6.7）。 |
+| `Is_Clean_Cluster_Rep` | `0` / `1` | 该骨架簇内 **PAINS-clean 成员中**的最优者；与 P0 的 `Is_Cluster_Rep`（簇内 ECR 最高，与化学无关）是**两个不同问题**（§5.14 第 5 条）。 |
+| `PLIP_HBonds` | 整数或空 | 该 pose 全部氢键数。 |
+| `PLIP_Anchor_HBonds` | 整数或空 | 仅**锚点残基上**的氢键数。 |
+| `PLIP_Hydrophobic` | 整数或空 | 疏水接触数。 |
+| `PLIP_Pi_SaltBridge` | 整数或空 | **π 堆积 + 盐桥合计**（一个合并计数，不是两列）。 |
+
+`PLIP_*` 四列在 PLIP 不可用/降级时留**空**而非 `0`：`0` 会被读成"测到 0 个"，而事实是"没有测量"（§5.13）。
+
+**序列化加固（与 `full_library_scores.csv` 同一契约）**：
+
+- 编码 **UTF-8 with BOM**（`encoding="utf-8-sig"`）+ `csv.QUOTE_ALL`。理由：Excel 会把纯数字外观的 ID（`40091e33`）改写成 `4.01E+37`，摧毁与其余交付表的 join key。读取端必须 `utf-8-sig` 且 ID 列按 `str` 读。
+- 文本列走 `_csv_safe()` 中和公式注入；**不使用** `="id"` 前缀——那会让 ID 对 pandas / R / `verify` 不可解析。
+- 数值列走 `_fmt_num()` 输出**定点普通数字**，使任何遵守引号规则的读取器都能 `float(cell)`。
+
+**`Rank` 语义（最容易被误读的一条）**：
+
+`Rank` 是 **ECR 复合分**名次（`affinity_mean=0.3 / sile=0.3 / cnn_score=0.2 / anchor_match_ratio=0.2` 的指数共识），**不是亲和力名次**。`Rank` 与 `ECR_Rank` 保持**全局**编号（P0 兼容）；**分轨视角必须读 `Rank_By_Affinity` / `Rank_By_ECR`**。该警告同时出现在模块 docstring、`export_screening_results_csv` docstring 与 README 中英两版——历史列名本身就在诱导这个误读。
+
+### 6.2 `eliminated_by` 九值词表与 `tier1_cutoff`（P1-9 B）
+
+`ELIMINATED_BY_VOCABULARY` 由 8 值**扩为 9 值**，新增 `TIER1_CUTOFF = "tier1_cutoff"`：
+
+| 值 | 读 / 写 | 含义 |
+| :--- | :--- | :--- |
+| `tier1_cutoff` | **写**（P1 起） | tier-1 双重晋级（`SILE Top X% ∪ Affinity Top Y%`）的截断。原因不再指向单一指标，故用模式中立的名字。 |
+| `tier1_sile` | **只读（legacy）** | P1 前的旧账本对每次 tier-1 截断都写这个值。P1 **不再写**它，但**必须继续可加载**，否则旧 `eliminated.jsonl` 无法 resume 并保留原始原因。 |
+| `tier2_strain` | 读/写 | tier-2 张力否决（`veto` 超阈值，或 `penalty` 超硬上限）。 |
+| `tier2_convergence` | 读/写 | 多 seed 不收敛（σ_ΔG 或 RMSD 超限）。**优先级高于 strain**（见 §6.6 边界 ⓐ）。 |
+| `tier2_ratio` | 读/写 | 通过张力+收敛 QC，但被 SILE 名额截断。 |
+| `dock_failed` | 读/写 | 真实对接失败（引擎异常 / 空 poses / ≥900 哨兵 / 正亲和力 seed）。 |
+| `posecheck_bond_length` | 读/写 | PoseCheck 键长门禁拦截。 |
+| `posecheck_unavailable` | 读/写 | PoseCheck 不可用时的 fail-closed 拦截。 |
+| `prep_timeout` | 读/写 | 制备阶段 watchdog 超时。 |
+
+**兼容纪律**：`FUNNEL_ELIMINATED_BY = ELIMINATED_BY_VOCABULARY − {dock_failed}`（`dock_failed` 有自己的列，不得重复计数）。`load_eliminated` 遇到词表外的原因**跳过并告警**，不得让审计文件中断运行或发明词表。
+
+### 6.3 tier-1 双轨晋级的 cap 单调规则（P1-9 B）
+
+晋级集合 = **`SILE` 腿 `ceil(n_valid × tier1_keep_ratio)` ∪ `affinity` 腿 `ceil(n_valid × tier1_affinity_ratio)`**，两腿跑在**同一个** `valid` 池上（物理可用分数，正亲和力已由调用方剔除），默认 `0.15 / 0.15`。
+
+**cap 绑定时的优先顺序（必须先读这一段再读数字）**：
+
+1. **SILE 腿胜出者优先填满 cap**。SILE 腿是 P1 之前的旧闸门，它的存活者正是旧代码会晋级的集合；一个"并集"若能把旧闸门保留的分子挤出去，就不是并集——它会一边声称只做加法、一边静默回归 P0 结果。
+2. 余量给 **affinity 腿胜出者**，按亲和力名次（最好的结合者优先）。
+3. 平局用 ligand id 确定性打破，保证同一输入恒得同一张表。
+
+由此得到**严格单调超集**：`P0 存活者 ⊆ P1 存活者`。该不变量由 `tests/test_p1_tier1_dual_track.py::test_dual_track_is_a_monotone_superset_of_the_p0_survivors` 钉死。
+
+> **文档与实现一致性（已修正，t15）**：`select_tier1_promotions()` 的 docstring 现已写明上述**三级优先级**（SILE 腿胜出者 → affinity 腿胜出者 → ligand id 确定性平局）与**单调超集不变式**，与实现逐条一致。
+> 其历史沿革仍值得记入审计：rank-sum 的初版在真实 6,489 分子宇宙上丢掉了 **120 个 P0 原本保留的分子**（SILE 排名 294–944）——一个伪装成"加法"的静默回归。这正是规则 1 存在的理由，也是 `test_dual_track_is_a_monotone_superset_of_the_p0_survivors` 钉死该不变式的原因。
+
+`affinity_ratio <= 0` 精确复现 P1 之前的单轨行为（只留 SILE 腿），旧结果始终可达。
+
+### 6.4 张力分层：`strain_mode` / 硬上限 / 化学型阈值（P1-9 C）
+
+> 细节见 §5.11；此处只列生效常量与默认理由的**读法**。
+
+| 配置 | 常量 / 默认 | 读法 |
+| :--- | :--- | :--- |
+| `strain_mode` | `Literal["veto","penalty"]`，默认 **`penalty`** | `veto` = P0 行为（`ΔE > max_strain_kcal` 即否决）。`penalty` = 阈值线内照常，阈值线到硬上限之间**保留但用 `ΔG_corr` 参与 SILE 排序**，仅超硬上限才否决。非法值在 `resolve_strain_mode()` fail-safe 到 `veto`（只会更严）。 |
+| `strain_hard_cap_kcal` | `None` → 构造期解析为 **`2 × max_strain_kcal` = 16.0** | `veto` 下不生效；此时 `StrainVerdict.hard_cap` **折回阈值**，账本记录的是**实际生效**的线，不谎报 16。 |
+| `max_strain_kcal` | `8.0` | 两种模式共用同一告警阈值。 |
+| `strain_thresholds_by_chemotype` | 默认 **空** | 键集与 `classify_chemotype()` 输出一致：`STRAIN_CHEMOTYPES = ("plain","glycoside","aglycone","macrocycle")`。覆盖值**同时抬高** `strain_cap_for()` 下限，否则一条 20 的覆盖会被全局 16 的硬上限架空。**默认为空是刻意的**：内置一个糖苷覆盖会让 `veto` 不再复现 P0 行为。 |
+
+`affinity_corrected = ΔG_raw + 0.5 × max(0, ΔE_strain − 3.0)` 在两种模式下**都**继续作为 SILE 的有效亲和力——否则 `penalty` 等于没生效。
+
+**resume 语义**：checkpoint 逐字保留 `is_strain_ok`，即该分子**被测量时**的判定。用 `penalty` 续跑一个 P0 `veto` 运行**不会**追溯性地放回已被否决的分子。
+
+### 6.5 Tier-1 搜索深度、锚点模式与 ECR 参数
+
+| 配置 | 常量 / 默认 | 读法 |
+| :--- | :--- | :--- |
+| `tier1_exhaustiveness` | `TIER1_EXHAUSTIVENESS_DEFAULT = 4`，范围 `1..64` | Tier-1 唯一构造点是 `_tier1_dock_params()`；`num_modes=1` 固定。**Tier-2 的 `exhaustiveness=8` 不受影响**；`conf.txt` 的 `exhaustiveness = 8`（Tier-3 复算参数）必须继续是 8，Tier-1 深度另写 `tier1_exhaustiveness = <n>`。 |
+| `--tier1-fast` | 别名 `= --tier1-exhaustiveness 4` | **优先级高于显式深度**：`fast` 永远意味着便宜档，否则同一行命令会因参数顺序不同而含义不同。 |
+| Uni-Dock 映射 | `<=4 → fast`、`5..16 → balance`、`>16 → detail` | `SEARCH_MODE_FAST_MAX_EXHAUSTIVENESS = 4` / `SEARCH_MODE_BALANCE_MAX_EXHAUSTIVENESS = 16`，单一实现 `search_mode_for_exhaustiveness()` 供单配体与批量两个构造器共用。边界**闭区间**（4 得 `fast`，与 `--tier1-fast` 文档一致）。 |
+| 默认仍为 4 的依据 | 实测 exh=8 的 GPU 成本约 **3.49×**，而两臂排名 Spearman / Top-N 重叠落在自身重复性噪声内 | 用 3 倍预算换外部标尺看不见的变化，不构成改默认的理由。**不声称 exh=8 无益**，只声称本样本不足以支撑改默认。见 §5.12 与 `docs/bench/2026-12-02-tier1-depth-results.json`。 |
+| `anchor_mode` | `Literal["contact","hbond","typed"]`，默认 **`contact`**（= P0） | `contact` = 4 Å 重原子接触即命中，签名向后兼容。`hbond` = 锚点残基必须出现在 `hbond` 相互作用里。`typed` = 每个锚点按 `RES:CHAIN:TYPE` 判定，`TYPE ∈ hbond\|hydrophobic\|pi\|salt\|any`；`any` 仍比 contact 严格（必须有任一类型的真实相互作用，而非裸接触）。 |
+| `--anchor-typed` 语法 | `RES:CHAIN:TYPE`，逗号/分号分隔，如 `"GLU179:A:hbond,MET181:A:any"` | **解析期**校验：非法残基名、非法 TYPE、缺链、空字段、非三段式都直接 `click.BadParameter`（exit 2）。typed 锚点的残基标签自动并入 `anchor_residues`。 |
+| `enable_plip_tier3` / `plip_tier3_top_n` | `True` / `100` | 仅对交付排名前 N 个候选跑 PLIP（逐 pose 独立子进程，成本必须显式有界）。`0` 等价关闭（四列留空）。 |
+| `ecr_weights` | 默认空 = `DEFAULT_ECR_WEIGHTS` | `affinity_mean=0.3, sile=0.3, cnn_score=0.2, anchor_match_ratio=0.2`。经 `parse_ecr_weights()` **归一化**（必须求和 1.0），未知指标名告警后忽略，负/非有限权重告警后忽略，空/全不可用回落默认集。 |
+| `ecr_sigma` / `ecr_sigma_fraction` | 空 → `sigma_r = max(ECR_SIGMA_MIN, ECR_SIGMA_FRACTION × N)`，即 **`max(1.0, 0.05N)`** | `ECR_SIGMA_FRACTION = 0.05`、`ECR_SIGMA_MIN = 1.0`。显式 `sigma_r` 优先。**模块不预设 0.10N 答案**；实测不支持改默认（见 §5.14 第 2 条）。 |
+| `sile_exponent` | `0.3` | `SILE = -ΔG / N_heavy^exponent`。`analysis.compute_ligand_efficiencies` 对非法值回落 0.3，不抛异常（排名不得因一个旋钮拼错而失败）。 |
+
+### 6.6 外部标尺口径（最终验收门槛）
+
+| 项 | 口径 |
+| :--- | :--- |
+| **硬门禁** | **纯亲和力榜 Top-100 与公司榜重叠 ≥ 0.53**（`reverse_test_stats.json` N=100 登记值）。该数是**确定性**的（给定同一 checkpoint 与公司表，零随机），故可作硬门槛。 |
+| **噪声地板** | **0.605 ± 0.036（1 sd）**，登记值写作 `0.607`。它是**单种子 200 次的点估计**，N=100 的种子间 sd 达 0.036、10 种子极差 0.48–0.74。**仅作参照上限，不可当硬线判"超过/未超过"**；引用时应报均值 ± 离散度。 |
+| 宇宙 | **4,580 行**（唯一 CAS 4,577 —— 3 个 CAS 各映射 2 个 ligand 实例）。构造：我方 tier-1 存在且 `affinity > 0`（剔除 999 哨兵与 `unphysical_positive`）且 CAS 可映射且公司也对接过，**排除 `_aglycone`**。 |
+| 交集口径 | **按 CAS set 取交**（沿用 `reverse_test.py`）。若改为按 `Ligand_ID` 取交会得到不同分母，**不可与 0.53 直接比较**。 |
+| 读取 | CSV 一律 `utf-8-sig`（文件带 BOM）；`Ligand_ID` / `CAS` 一律 `str`。 |
+| **checkpoint 来源** | 外部标尺必须由 **P1 代码新跑的 run 产出的 checkpoint** 复算。**旧 checkpoint（`mkk4_8yp5_nblv1005_20261129`）的 0.53 不能冒充 P1 结果**——它只能作为口径模板。若 P1 只改排序层而未重跑对接，纯亲和力榜理论上不变，此时"不倒退"是**平凡成立**，不得当成 P1 的成果。 |
+
+### 6.7 PAINS-Clean 簇代表与覆盖度门禁（P1-12）
+
+- `Is_Cluster_Rep` 保持 P0 语义（簇内 ECR 最高，每簇恒有且仅有一个），**不变**。
+- `Is_Clean_Cluster_Rep` 只在 `pains_clean is True` 的行中选。**`None`（未评估）不得升级为 clean**——把"没测过"提升为"干净"是伪造结论。若某簇全部成员都不干净，回落为该簇最优成员，该行自己的 `PAINS_Clean=0` 可证伪。
+- 判定优先级：配体 `qc_profile` 优先（制备阶段真正跑过的评估），`Alerts` 是旧 checkpoint 的兜底；**已存在的判定值永不覆盖**。`resolve_pains_clean()` 必须在选代表**之前**调用。
+- **覆盖度门禁**：`funnel_by_chemotype.csv` 追加 `Flag` 列（P0 12 列名称与顺序不变）。当 `retention < COVERAGE_MIN_RETENTION (5%)` **且** 层输入 `>= COVERAGE_MIN_STAGE_INPUT (30)` 时写 `Flag=COVERAGE_LOW` 并 `log.warning`。两个条件都必要：只留比率会误标小化学型（4 存 1 = 25%）；只留样本量则任何化学型都"看起来正常"。层输入为 0 时 `retention=None`，**不判定**（避免虚假的 0%）。`delivered` 层按 `N_Input` 计。`funnel.csv` 仍是 `key,value` 两列，覆盖度**只**进 `funnel_by_chemotype.csv`。
+
+### 6.8 五个必须与结论同读的边界（**不得省略**）
+
+P1 有一类修复看起来像"提升了糖苷覆盖率"，实测并非如此。以下五条必须与任何引用 P1 成绩的文字同时出现。
+
+**ⓐ `01614001_glycoside` 从来不是"被张力否决"的分子 —— t2 的原表述需按 t5 复算修正。**
+
+该分子 `strain = 7.36 kcal/mol`，**本来就通过 8.0 的 veto 线，从未被否决过**。它的 `raw SILE = 3.6333 > 门槛 3.4497`，但 `affinity_corrected` 使其 **`corrected SILE = 2.8548 < 3.4497`**。因此：
+
+> **「取消张力硬否决」不是救回它的机制；真正压制它的是张力惩罚进入 SILE 排序。**
+
+t2 报告 §3.2/§4.1 把"取消硬否决即可救回 1 个"列为 not confirmed，方向正确但机制表述不精确；**应以本条的机制表述为准**。这也说明 P1-9 若真想让糖苷复活，必须允许 SILE 不吃张力惩罚（或分层/独立配额），而非只抬高否决线。
+
+**ⓑ tier-2 双轨晋级实测零收益。**
+
+t4 在 t2 的 971 个真实候选上复算：**8 个 strain-clean 糖苷在单轨与双轨下都进入 0 个 tier-3 名额**。与 ⓐ 同一根因——它们的瓶颈是 corrected SILE 排序，而不是名额挤占。**不得把 tier-2 双轨描述为糖苷恢复手段。**
+
+**ⓒ tier-1 双轨只多 56 个名额，且两个口径不可混用。**
+
+P0a-3 口径（6,489 行实测，剔除正亲和力后 `n_valid=6287`）：单轨 944 晋级 / 63 糖苷 → 双轨 1000 晋级 / 93 糖苷，`rescued=56`（糖苷 30），`dropped=0`。
+
+> **口径警告**：t2 报告的 **970 / 65** 用的是**非哨兵分母 6463**（含 176 个正亲和力分子，`ceil(6463×0.15)=970`）；当前代码因 P0a-3 排除正亲和力后为 **6287 → 944 / 63**。**两者都不是错，但不可混用**——引用"tier-1 晋级数"时必须同时说明分母口径。
+
+**ⓓ strain `penalty` 确实救回 102 个（糖苷 20），但交付 top-100 完全不变。**
+
+971 个真实 tier-2 记录、走产品判定函数（不重新对接）：`veto` → `penalty` 使 QC 通过数 **666 → 768**，救回 **102**（糖苷 **20**），丢失 **0**（严格单调超集）。
+
+但：
+
+- **交付 top-100 两种模式 100/100 完全相同，糖苷在两种模式下都是 0**；
+- 被救回者的 corrected SILE **最高仅 2.3877**，门槛 3.4497 —— 救回的全是排名靠后的分子，没有一个能进交付 top-100。
+
+> **P1-9 不改变交付 top-100，不得宣传为覆盖率改善。** 任何"P1-9 提升了糖苷留存"的说法都与实测相反。
+
+**ⓔ P2 唯一有实测收益的方向：SILE 改用 raw affinity 排序（本次未实现）。**
+
+把 SILE 改成用 **raw affinity**（完全不吃张力惩罚）排序时，top-100 会出现 **6 个糖苷**（raw 门槛 3.4716，`01614001` raw SILE 3.6333 过线）。
+
+> 这是 **P2 的决策输入**，**不是本次改动的效果**，**不得引用为 P1-9 / P1-12 的收益**。本次交付未实现它。
+
+**一条统计口径附注（避免复算争议）**：t2 与 t5 的日志中"糖苷 strain 中位数"分别打印 **16.00**（标准中位数，n=66 取中间两值均）与 **16.20**（上中位数 `s[n//2]` = 16.1981）。同一份数据、两种取法；引用时须注明取法，不得当成两批不同的测量。
+
+### 6.9 P1 交付验证基线
+
+| 检查 | 结果 |
+| :--- | :--- |
+| P0 目标 15 文件回归 | **438 passed / 0 failed / 0 skipped**（312+126，与 t1 基线逐位一致） |
+| 全库 | 1,155+ passed / 36 skipped / 1 failed（仅已知 `test_cli_agent::test_dock_demo_and_post_dock_actions_end_to_end`，worktree 无 `resources/bin` 致 vina 不可用；设 `DOCKSTUDIO_VINA` 后单跑通过，不在 438 清单内） |
+| 外部标尺 | N100 = 0.530，Δ = 0.000（**由 P1 口径复算，非旧 checkpoint 冒充**） |
+| 静态检查 | ruff check / ruff format / compileall 全通过 |
+
+**P1 各任务的细节章节**：导出层与双轨排名见 §6.1；`eliminated_by` 与 tier-1 双轨见 §6.2 / §6.3 及 §5.4；张力分层见 §5.11；搜索深度见 §5.12；PLIP 与 typed 锚点见 §5.13；ECR / PAINS-Clean / 覆盖度见 §5.14。
+
+**验收清单（P1 追加第 15 条）**：`screening_results.csv` 35 列且前 26 列逐字不变、BOM+QUOTE_ALL 可回读、`Rank` 与 `Rank_By_*` 语义不混；`tier1_cutoff` 可写而 `tier1_sile` 可读不可写；cap 绑定时 P0 存活者零丢失；`veto` 与 P0 逐位相同、`penalty` 的 SILE 确实吃 `affinity_corrected`；`tier1_exhaustiveness` 写入 `conf.txt` 且不改写 `exhaustiveness=8`；typed 锚点解析期报错、PLIP 降级四列为空；ECR 权重归一化与 sigma 默认规则；`PAINS_Clean` 三态与 clean 代表三情形；`Flag` 列 5%/30 边界。全部有测试或日志证据。

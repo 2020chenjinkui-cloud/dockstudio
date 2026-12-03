@@ -767,6 +767,11 @@ def test_tier2_strain_penalty_applied_and_no_unconverged_backdoor(tmp_path: Path
                 tier2_max_candidates=100,
                 tier2_seeds=[42, 1024, 2026],
                 max_strain_kcal=8.0,
+                # P1-9 把「8 kcal/mol 即否决」改成可选策略（默认 penalty + 16
+                # kcal/mol 硬上限）。本用例整场断言的就是 P0 的否决行为，因此显式
+                # 钉住 ``veto``；默认策略的判定矩阵、硬上限边界与化学型覆盖由
+                # ``tests/test_p1_strain_tiering.py`` 覆盖。断言本身一字未改。
+                strain_mode="veto",
                 max_sigma_dG=0.35,
                 max_rmsd_seed=2.0,
                 enable_gnina_rescore=False,
@@ -1494,6 +1499,35 @@ EXPECTED_HEADLESS_KWARGS = {
     "macrocycle_mode",
     "physiological_ph",
     "no_ph_correction",
+    # P1-9: dual-track tier-1 promotion + configurable SILE exponent.  Both are
+    # first-class CLI flags, so the headless forwarder must pass them through.
+    "tier1_affinity_ratio",
+    "sile_exponent",
+    # P1-10: ECR weights/sigma.  These are the knobs the external benchmark turns,
+    # so a headless run that silently dropped them would make a measured
+    # comparison ("does 0.10*N rank better?") impossible to reproduce.
+    "ecr_weights",
+    "ecr_sigma",
+    "ecr_sigma_fraction",
+    # P1-9 strain tiering: the mode, the absolute hard cap and the per-chemotype
+    # threshold overrides are first-class flags too (an unexposed policy knob
+    # would silently keep the default while the user believes it was set).
+    "strain_mode",
+    "strain_hard_cap_kcal",
+    "strain_threshold_overrides",
+    # P1-10: Tier-1 search depth + the library-scale "cheap pass" alias.  Both are
+    # first-class CLI flags on `screen`, so this exact-set assertion must list
+    # them - the set check exists precisely to catch a flag that is parsed but
+    # never forwarded (a silent no-op is worse than a missing flag).
+    "tier1_exhaustiveness",
+    "tier1_fast",
+    # P1-11: PLIP Tier-3 pass + anchor semantics.  Same rule as every other
+    # first-class flag on `screen`: parsed-but-not-forwarded would be a silent
+    # no-op, so the exact-set assertion must list them.
+    "enable_plip_tier3",
+    "plip_tier3_top_n",
+    "anchor_mode",
+    "anchor_typed",
 }
 
 
@@ -1632,6 +1666,17 @@ def test_cli_entrypoint_and_agent_repl_screen_all_flags(
     assert recorded["macrocycle_mode"] == "auto-split"
     assert recorded["physiological_ph"] == pytest.approx(7.4)
     assert recorded["no_ph_correction"] is False
+    # P1-10: 未显式给出时保持 "未指定"（None），由解析器决定默认 8 / --tier1-fast=4；
+    # 绝不能在这里偷偷落成 4，否则 --tier1-fast 与 "没给" 就无法区分。
+    assert recorded["tier1_exhaustiveness"] is None
+    assert recorded["tier1_fast"] is False
+    # P1-11: 未显式给出时使用文档化默认值（PLIP 对 Top-100 默认开启 / contact 锚点）
+    assert recorded["enable_plip_tier3"] is True
+    assert recorded["plip_tier3_top_n"] is None  # None -> 解析器给默认 100
+    assert recorded["anchor_mode"] == "contact"
+    # The click callback normalises ``--anchor-typed`` to a parsed list (empty
+    # when the flag is absent) - parse-time validation needs the list anyway.
+    assert recorded["anchor_typed"] == []
 
     # P0a-2: 显式开关同样无损转发
     recorded.clear()

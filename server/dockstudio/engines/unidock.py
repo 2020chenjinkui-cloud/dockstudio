@@ -21,6 +21,36 @@ from .vina import VinaEngine, _key_lines, annotate_error, parse_vina_out
 log = get_logger("engines.unidock")
 
 
+#: Uni-Dock ``--search_mode`` depth presets, as implemented by its own source
+#: (``src/main/main.cpp``): ``fast`` = exhaustiveness 128 / max_step 20,
+#: ``balance`` = 384 / 40, ``detail`` = 512 / 40.  Those are *internal* values -
+#: DockStudio's ``DockParams.exhaustiveness`` is translated into a mode, so an
+#: ``exhaustiveness`` of 4 and one of 5 differ by far more than one step (fast vs
+#: balance: 128 vs 384 evaluations).  The mapping is factored out of the two
+#: command builders so a single-ligand run and a GPU batch run can never claim
+#: different depths for the same ``DockParams`` (P1-10).
+SEARCH_MODE_FAST_MAX_EXHAUSTIVENESS = 4
+SEARCH_MODE_BALANCE_MAX_EXHAUSTIVENESS = 16
+
+
+def search_mode_for_exhaustiveness(exhaustiveness: int) -> str:
+    """Map ``DockParams.exhaustiveness`` onto Uni-Dock's ``--search_mode``.
+
+    * ``<= 4``  -> ``fast``    (the Tier-1 cheap pass; P1-10 default)
+    * ``<= 16`` -> ``balance`` (``exhaustiveness=8`` - the Tier-2 depth)
+    * else      -> ``detail``
+
+    The boundaries are inclusive by design: a caller asking for 4 gets ``fast``,
+    which is what ``--tier1-fast`` documents.  Out-of-range values are already
+    rejected by ``DockParams`` (``ge=1, le=64``), so this only picks a mode.
+    """
+    if exhaustiveness <= SEARCH_MODE_FAST_MAX_EXHAUSTIVENESS:
+        return "fast"
+    if exhaustiveness <= SEARCH_MODE_BALANCE_MAX_EXHAUSTIVENESS:
+        return "balance"
+    return "detail"
+
+
 def _normalize_batch_output(matched_file: Path, lig_run_dir: Path) -> Path:
     """Archive one Uni-Dock batch output as ``<lig_run_dir>/out.pdbqt``.
 
@@ -122,11 +152,7 @@ class UniDockEngine(VinaEngine):
     ) -> list[str]:
         # Uni-Dock: --ligands (batch spelling), --search_mode in place of
         # --exhaustiveness, no --cpu/--energy_range.
-        mode = (
-            "fast"
-            if params.exhaustiveness <= 4
-            else ("balance" if params.exhaustiveness <= 16 else "detail")
-        )
+        mode = search_mode_for_exhaustiveness(params.exhaustiveness)
         return [
             binary,
             "--receptor",
@@ -165,11 +191,7 @@ class UniDockEngine(VinaEngine):
         out_dir_path: str,
     ) -> list[str]:
         """Constructs the Uni-Dock CLI command for multi-ligand GPU batch docking."""
-        mode = (
-            "fast"
-            if params.exhaustiveness <= 4
-            else ("balance" if params.exhaustiveness <= 16 else "detail")
-        )
+        mode = search_mode_for_exhaustiveness(params.exhaustiveness)
         cmd = [
             binary,
             "--receptor",

@@ -36,6 +36,45 @@ def _plip_available() -> bool:
     return True
 
 
+def plip_available() -> bool:
+    """Public PLIP availability probe (P1-11 Tier-3 pass).
+
+    Honours ``DOCKSTUDIO_NO_PLIP=1`` exactly like :func:`analyze_pose`, so a run
+    that disables PLIP reports ``PLIP_UNAVAILABLE`` instead of pretending the
+    pass ran.  Import failures (missing wheel / broken ABI) return ``False``.
+    """
+    import os
+
+    if os.environ.get("DOCKSTUDIO_NO_PLIP") == "1":
+        return False
+    try:
+        return _plip_available()
+    except Exception:  # 降级兜底 - a broken install must degrade, not crash the run
+        return False
+
+
+def analyze_pose_interactions_only(
+    protein_pdb: Path,
+    pose_sdf: Path,
+    work_dir: Path,
+    use_plip: bool = True,
+) -> PoseAnalysis:
+    """Interaction-only analysis (no PoseCheck) for the P1-11 Tier-3 pass.
+
+    Same PLIP-first / builtin-fallback contract as :func:`analyze_pose`, but the
+    caller (``ScreeningRunner._analyse_tier3_interactions``) has already run the
+    PoseCheck geometry gate on this exact pose, so paying for it twice would
+    double the per-candidate cost for no information.
+    """
+    return analyze_pose(
+        protein_pdb,
+        pose_sdf,
+        work_dir,
+        use_plip=use_plip,
+        run_pose_check=False,
+    )
+
+
 def _patch_openbabel_for_plip() -> None:
     """openbabel-wheel ships without the inchikey format; PLIP calls it
     unconditionally. Swallow that one ValueError."""
@@ -371,24 +410,36 @@ def analyze_pose(
     work_dir: Path,
     use_plip: bool = True,
     box: Box | None = None,
+    run_pose_check: bool = True,
 ) -> PoseAnalysis:
-    """Analyze one pose against the protein. Tries PLIP, falls back to builtin."""
+    """Analyze one pose against the protein. Tries PLIP, falls back to builtin.
+
+    ``run_pose_check=False`` skips the PoseBusters/builtin pose-quality check when
+    the caller has already run it (the P1-11 Tier-3 path runs PoseCheck itself and
+    only wants the interaction list here).  Default ``True`` keeps the existing
+    behaviour for every other caller.
+    """
     import os
 
     if os.environ.get("DOCKSTUDIO_NO_PLIP") == "1":
         use_plip = False
     from .posecheck import check_pose
 
-    pose_idx = int(pose_sdf.stem.rsplit("_", 1)[-1]) if "_" in pose_sdf.stem else 1
+    pose_idx = 1
+    if "_" in pose_sdf.stem:
+        tail = pose_sdf.stem.rsplit("_", 1)[-1]
+        if tail.isdigit():
+            pose_idx = int(tail)
     warnings: list[str] = []
     pose_check = None
-    try:
-        pose_check = check_pose(pose_sdf, box=box, pose_index=pose_idx, protein_pdb=protein_pdb)
-    except Exception as exc:  # 降级兜底
-        log.warning("pose check failed (non-fatal): %s", exc)
-        warnings.append(f"姿态质检失败（不影响分析）: {exc}")
-    if pose_check is not None and pose_check.source == "builtin":
-        warnings.append("PoseBusters 未启用或运行失败，本次使用内置几何检查。")
+    if run_pose_check:
+        try:
+            pose_check = check_pose(pose_sdf, box=box, pose_index=pose_idx, protein_pdb=protein_pdb)
+        except Exception as exc:  # 降级兜底
+            log.warning("pose check failed (non-fatal): %s", exc)
+            warnings.append(f"姿态质检失败（不影响分析）: {exc}")
+        if pose_check is not None and pose_check.source == "builtin":
+            warnings.append("PoseBusters 未启用或运行失败，本次使用内置几何检查。")
     if use_plip and _plip_available():
         try:
             interactions = _run_plip_selected(protein_pdb, pose_sdf, work_dir)

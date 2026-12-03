@@ -6,8 +6,9 @@ Covers the parts of the plan (§P0a-3, §P0a-4) that the pre-existing tests did 
   sile / le / n_heavy`` - without them the MKK4 post-mortem could not say whether
   the 65 tier-2 glycosides died of strain, convergence or the ratio cut;
 * every funnel elimination carries an ``eliminated_by`` in ``eliminated.jsonl``
-  (``tier1_sile`` / ``tier2_strain`` / ``tier2_convergence`` / ``tier2_ratio`` /
-  ``dock_failed`` / ``posecheck_bond_length``);
+  (``tier1_cutoff`` / ``tier1_sile`` [legacy, read-only] / ``tier2_strain`` /
+  ``tier2_convergence`` / ``tier2_ratio`` / ``dock_failed`` /
+  ``posecheck_bond_length``);
 * a positive affinity is a *failed dock* at runtime - fresh dock, GPU batch,
   checkpoint resume and single-tier alike - not only in the exported CSV;
 * ``funnel_by_chemotype.csv`` reports plain/glycoside/aglycone/macrocycle
@@ -180,9 +181,23 @@ class TestRecordTier2AuditFields:
 
 
 class TestEliminatedByLedger:
-    def test_tier1_sile_records_the_cut(self, tmp_path):
+    def test_tier1_cutoff_records_the_cut(self, tmp_path):
+        """P1-9: the tier-1 reason is ``tier1_cutoff``, not ``tier1_sile``.
+
+        Promotion is now ``SILE Top X% ∪ Affinity Top Y%``, so a molecule dropped
+        by the cut-off did not necessarily lose on SILE.  The *behaviour* asserted
+        here is unchanged from P0 (highest-SILE molecule survives the cap); only
+        the ledger vocabulary moved.  ``tier1_sile`` stays loadable for old
+        ledgers - see ``TestResumeEliminationLedger``.
+        """
         runner = _bare_runner(
-            tmp_path, enable_tiered_funnel=True, tier1_keep_ratio=1.0, tier1_max_candidates=1
+            tmp_path,
+            enable_tiered_funnel=True,
+            tier1_keep_ratio=1.0,
+            # Single-track so this test keeps exercising the cap rather than the
+            # union; the dual-track cases live in tests/test_p1_tier1_dual_track.py.
+            tier1_affinity_ratio=0.0,
+            tier1_max_candidates=1,
         )
         completed = {}
         for i in range(3):
@@ -201,10 +216,15 @@ class TestEliminatedByLedger:
         passed = runner._run_tier1(completed)
         assert [r["ligand"].id for r in passed] == ["L0"]  # highest SILE kept
         ledger = _ledger(runner.out_dir)
-        assert ledger["L1"]["eliminated_by"] == "tier1_sile"
-        assert ledger["L2"]["eliminated_by"] == "tier1_sile"
+        assert ledger["L1"]["eliminated_by"] == "tier1_cutoff"
+        assert ledger["L2"]["eliminated_by"] == "tier1_cutoff"
         assert ledger["L1"]["detail"]["sile"] == 2.0
         assert ledger["L1"]["detail"]["tier"] == 1
+        # P1-9 ledger detail: both leaderboard positions plus the union size.
+        assert ledger["L1"]["detail"]["sile_rank"] == 2
+        assert ledger["L1"]["detail"]["kept_sile"] is True
+        assert ledger["L1"]["detail"]["n_union"] == 3
+        assert ledger["L1"]["detail"]["n_valid"] == 3
 
     def test_tier2_convergence_strain_and_ratio_are_distinguished(self, tmp_path):
         runner = _bare_runner(

@@ -27,6 +27,10 @@
 - 五步向导：受体 → 配体 → 口袋 → 对接 → 分析，每步带校验与明确指引
 - 内置**一键示例项目**：HIV-1 蛋白酶（1HSG）受体/配体预置，一键跑通端到端
 - 批量虚拟筛选：分子库队列、暂停/取消、亲和性排行、一键 CSV 导出
+- **双轨排名**：`screening_results.csv` 把母体分子与中药苷元**分轨**排名（`Track` ∈ `parent|aglycone`，`Rank_By_Affinity` / `Rank_By_ECR` 在各自轨内从 1 开始），并输出 `PAINS_Clean` / `Is_Clean_Cluster_Rep` 与 PLIP 相互作用计数
+- **`Rank` 是 ECR 复合分排名，不是亲和力排名**——它由亲和力、SILE、CNN 打分与锚点满足率共识而来；纯结合能榜请看 `Rank_By_Affinity`
+- **Tier-1 搜索深度可配置，不再硬编码**：`--tier1-exhaustiveness`（1–64）/ `--tier1-fast`（= 4）。默认仍为 4——Uni-Dock GPU 实测显示 exhaustiveness 8 的单分子墙钟约为 4 的 3 倍，而外部标尺看不到相应的排名改善（见 `docs/bench/2026-12-02-tier1-depth-results.json`）。`conf.txt` 会记录 `tier1_exhaustiveness`，交付包可自证其首层筛选深度
+- **Tier 3 PLIP 相互作用计数与 typed 锚点**：`--enable-plip-tier3`（默认对交付 Top-100 开启）复用隔离 PLIP 子进程并写入 `PLIP_HBonds` / `PLIP_Anchor_HBonds` / `PLIP_Hydrophobic` / `PLIP_Pi_SaltBridge` 四列；`--anchor-mode contact|hbond|typed` 把锚点判定从 P0 的 4 Å 接触改为按相互作用类型判定（`--anchor-typed "GLU179:A:hbond,MET181:A:any"`）。PLIP 不可用时降级 contact 并在 `Alerts` 写 `PLIP_UNAVAILABLE`，四列**留空**（绝不以 0 冒充「测到 0 个」）
 - 柔性受体残基支持，报错信息说人话
 - **等价命令行复现**：每次 GUI 运行都展示其真实执行的 `vina`/`smina` 命令
 

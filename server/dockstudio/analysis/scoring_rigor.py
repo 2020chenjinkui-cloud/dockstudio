@@ -5,7 +5,9 @@ and virtual screening enrichment analytics (BEDROC, AUROC, EF1%, EF5%)."""
 
 from __future__ import annotations
 
+import logging
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -22,6 +24,8 @@ try:
 except ImportError:
     _HAS_SCIPY = False
 
+_log = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # 1. Ligand Efficiency Metrics (LE, SILE, LLE)
 # ---------------------------------------------------------------------------
@@ -32,12 +36,13 @@ def compute_ligand_efficiencies(
     num_heavy_atoms: int,
     clogp: float | None = None,
     default_none_clogp_to_zero: bool = True,
+    sile_exponent: float = 0.3,
 ) -> dict[str, float | None]:
     """Computes Ligand Efficiency (LE), Size-Independent LE (SILE), and Lipophilic LE (LLE).
 
     Formulas:
         LE   = -affinity / N_heavy
-        SILE = -affinity / (N_heavy ** 0.3)
+        SILE = -affinity / (N_heavy ** sile_exponent)      (exponent defaults to 0.3)
         LLE  = (-affinity / 1.364) - cLogP
 
     Args:
@@ -45,16 +50,30 @@ def compute_ligand_efficiencies(
         num_heavy_atoms: Number of non-hydrogen heavy atoms.
         clogp: Calculated octanol-water partition coefficient.
         default_none_clogp_to_zero: If True, missing cLogP defaults to 0.0 (LLE = pKd).
+        sile_exponent: Size-correction exponent (P1-9, ``--sile-exponent``).  The
+            historical 0.3 is the default; a smaller exponent weakens the size
+            penalty (large glycosides stop being pushed down purely for their
+            atom count), a larger one strengthens it.  Non-positive or
+            non-finite values fall back to 0.3 rather than raising, because this
+            runs inside the funnel hot path where a bad parameter must not abort
+            a multi-hour run - the CLI validates the range up front.
 
     Returns:
         dict with keys "le", "sile", "lle".
     """
+    try:
+        exponent = float(sile_exponent)
+    except (TypeError, ValueError):
+        exponent = 0.3
+    if not math.isfinite(exponent) or exponent <= 0:
+        exponent = 0.3
+
     if num_heavy_atoms <= 0:
         le = 0.0
         sile = 0.0
     else:
         le = round(-affinity / num_heavy_atoms, 4)
-        sile = round(-affinity / (num_heavy_atoms**0.3), 4)
+        sile = round(-affinity / (num_heavy_atoms**exponent), 4)
 
     pkd = -affinity / 1.364
     if clogp is not None and not math.isnan(clogp):
@@ -755,6 +774,155 @@ evaluate_docked_strain = compute_internal_strain_energy
 
 
 # ---------------------------------------------------------------------------
+# 2b. Strain tiering policy: veto vs penalty + hard cap (P1-9)
+# ---------------------------------------------------------------------------
+
+#: P0 behaviour: reject the candidate as soon as the strain exceeds the threshold.
+STRAIN_MODE_VETO = "veto"
+#: P1-9 (default): keep the strain-corrected affinity in SILE, only reject above
+#: the hard cap.
+STRAIN_MODE_PENALTY = "penalty"
+
+STRAIN_MODES: tuple[str, ...] = (STRAIN_MODE_VETO, STRAIN_MODE_PENALTY)
+
+#: Machine-readable rejection reasons (written to ``eliminated.jsonl`` detail).
+STRAIN_REJECT_ABOVE_THRESHOLD = "strain_above_threshold"
+STRAIN_REJECT_ABOVE_HARD_CAP = "strain_above_hard_cap"
+
+
+@dataclass(frozen=True)
+class StrainVerdict:
+    """Outcome of the strain tiering decision for a single pose.
+
+    Attributes:
+        is_strain_ok: Whether the pose may stay in the funnel.
+        mode: The *resolved* mode (``veto`` / ``penalty``); an unknown request
+            falls back to ``veto``.
+        threshold: The advisory high-strain line that applied to this chemotype
+            (kcal/mol).
+        hard_cap: The ``penalty``-mode rejection bound that applied to this
+            chemotype (kcal/mol).  Equal to ``threshold`` in ``veto`` mode.
+        reason: ``None`` when accepted, otherwise
+            :data:`STRAIN_REJECT_ABOVE_THRESHOLD` / :data:`STRAIN_REJECT_ABOVE_HARD_CAP`.
+        above_threshold: True when the strain exceeded ``threshold`` but the pose was
+            still accepted - i.e. the score carried the strain penalty (``ΔG_corr``)
+            instead of a veto.  This is the flag a delivery report must surface, so
+            a penalised-but-kept candidate never looks like a clean one.
+    """
+
+    is_strain_ok: bool
+    mode: str
+    threshold: float
+    hard_cap: float
+    reason: str | None
+    above_threshold: bool
+
+
+def resolve_strain_mode(mode: str | None) -> str:
+    """Normalise a strain mode string; anything unknown fails safe to ``veto``.
+
+    ``veto`` is the stricter of the two, so an unparseable configuration can only
+    ever remove candidates, never quietly widen acceptance.
+    """
+    value = str(mode or "").strip().lower()
+    return value if value in STRAIN_MODES else STRAIN_MODE_VETO
+
+
+def evaluate_strain_verdict(
+    strain_energy: float | None,
+    *,
+    mode: str = STRAIN_MODE_PENALTY,
+    threshold: float = 8.0,
+    hard_cap: float = 16.0,
+    pose_is_real: bool = True,
+) -> StrainVerdict:
+    """Decides whether a pose's conformational strain keeps it in the funnel.
+
+    The two modes share one formula (the strain-corrected affinity
+    ``ΔG_corr = ΔG + 0.5 * max(0, ΔE - 3)`` produced by
+    :func:`compute_internal_strain_energy` is what SILE consumes either way) and
+    differ only in the rejection line:
+
+    * ``veto`` (P0): reject when ``ΔE > threshold``.
+    * ``penalty`` (P1-9): reject when ``ΔE > hard_cap``; between the threshold and
+      the cap the pose is *kept and penalised*, not vetoed.
+
+    A pose whose atoms are not the ligand's own (``pose_is_real=False``, e.g. a
+    template-anchored placeholder) never rejects a candidate: its strain is a
+    measurement artefact, so the value is reported but not acted on.
+
+    Why the default is ``penalty`` with a 16 kcal/mol cap - and the counter-evidence
+    that must travel with it - is documented on
+    ``dockstudio.models.ScreeningConfig.strain_mode``: the measured glycoside
+    strain distribution is a size/flexibility artefact (median 16.00 vs 1.57
+    kcal/mol), but removing the veto rescues only **one** glycoside
+    (``01614001_glycoside``), the tier-2 dual-track counterfactual showed zero
+    additional tier-3 slots, and the real bottleneck is the size bias inside SILE
+    after the penalty.  This function is a *tiering* control, not a glycoside
+    rescue.
+
+    Args:
+        strain_energy: ΔE_strain in kcal/mol (``None``/NaN/inf -> 0.0).
+        mode: ``veto`` or ``penalty`` (unknown -> ``veto``).
+        threshold: Advisory high-strain line for this chemotype (kcal/mol).
+        hard_cap: ``penalty``-mode rejection bound for this chemotype (kcal/mol).
+        pose_is_real: False when the geometry is not a real docked pose.
+
+    Returns:
+        :class:`StrainVerdict`.
+    """
+    resolved = resolve_strain_mode(mode)
+    try:
+        energy = float(strain_energy) if strain_energy is not None else 0.0
+    except (TypeError, ValueError):
+        energy = 0.0
+    if not math.isfinite(energy) or energy < 0.0:
+        energy = max(0.0, energy) if math.isfinite(energy) else 0.0
+
+    try:
+        line = float(threshold)
+    except (TypeError, ValueError):
+        line = 8.0
+    if not math.isfinite(line) or line < 0.0:
+        line = 8.0
+    try:
+        cap = float(hard_cap)
+    except (TypeError, ValueError):
+        cap = 2.0 * line
+    if not math.isfinite(cap) or cap < 0.0:
+        cap = 2.0 * line
+
+    if resolved == STRAIN_MODE_VETO:
+        # P0 semantics: the cap is not a separate line; the threshold is the veto.
+        cap = line
+        if not pose_is_real:
+            return StrainVerdict(True, resolved, line, line, None, False)
+        above = energy > line
+        return StrainVerdict(
+            not above,
+            resolved,
+            line,
+            line,
+            STRAIN_REJECT_ABOVE_THRESHOLD if above else None,
+            False,
+        )
+
+    # penalty mode: the cap can never be stricter than the chemotype's own line.
+    cap = max(cap, line)
+    if not pose_is_real:
+        return StrainVerdict(True, resolved, line, cap, None, False)
+    above_cap = energy > cap
+    return StrainVerdict(
+        not above_cap,
+        resolved,
+        line,
+        cap,
+        STRAIN_REJECT_ABOVE_HARD_CAP if above_cap else None,
+        (not above_cap) and energy > line,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 3. Multi-Seed Convergence Evaluation
 # ---------------------------------------------------------------------------
 
@@ -832,21 +1000,236 @@ def _rank_array(arr: np.ndarray, higher_is_better: bool) -> np.ndarray:
     return ranks
 
 
+#: Default ECR metric weights (P1-10).  ``affinity_mean`` covers binding energy,
+#: ``sile`` binding efficiency, ``cnn_score`` the orthogonal CNN pose score and
+#: ``anchor_match_ratio`` the pharmacophore fit.  ``affinity_corrected`` is
+#: deliberately **not** in the default set - see :data:`ECR_METRIC_ALIASES`.
+DEFAULT_ECR_WEIGHTS: dict[str, float] = {
+    "affinity_mean": 0.3,
+    "sile": 0.3,
+    "cnn_score": 0.2,
+    "anchor_match_ratio": 0.2,
+}
+
+#: Metric name -> ``ScreeningCandidateRow`` attribute it reads.  Only these keys
+#: may appear in ``--ecr-weights``; anything else is rejected at parse time so a
+#: typo cannot silently vanish into a normalised weight set.
+#:
+#: ``affinity_corrected`` maps to ``affinity_corrected`` and is *supported but not
+#: default*.  It is ``ΔG_raw + 0.5 * max(0, ΔE_strain - 3)`` (P1-9) - i.e. the
+#: strain-penalised form of ``affinity_mean`` - so putting both in one weight set
+#: counts the same binding signal twice, once raw and once penalised.  A run that
+#: wants the strain penalty inside ECR should use ``affinity_corrected`` *instead
+#: of* ``affinity_mean``, not on top of it; :func:`parse_ecr_weights` warns when a
+#: caller supplies both.
+ECR_METRIC_ALIASES: dict[str, str] = {
+    "affinity_mean": "affinity_mean",
+    "affinity_corrected": "affinity_corrected",
+    "sile": "sile",
+    "le": "le",
+    "lle": "lle",
+    "cnn_score": "cnn_score",
+    "cnn_affinity": "cnn_affinity",
+    "anchor_match_ratio": "anchor_match_ratio",
+}
+
+#: Default ECR decay scale rule: ``sigma_r = max(1.0, ECR_SIGMA_FRACTION * N)``.
+ECR_SIGMA_FRACTION = 0.05
+ECR_SIGMA_MIN = 1.0
+
+#: Alert written when a candidate's ``anchor_match_ratio`` is a *degraded*
+#: (contact-mode) verdict rather than the requested typed/hbond semantics.
+ECR_ANCHOR_DEGRADED_ALERT = "ANCHOR_MODE_DEGRADED"
+
+
+def parse_ecr_weights(
+    spec: str | dict[str, float] | None,
+    *,
+    log: Any = None,
+) -> dict[str, float]:
+    """Parse a ``--ecr-weights`` specification (P1-10).
+
+    Accepts ``"affinity_mean=0.3,sile=0.3,cnn_score=0.2,anchor_match_ratio=0.2"``
+    (the CLI form) or an already-parsed mapping.  Returns a **normalised** weight
+    dict (weights sum to 1.0).  The function is deliberately silent about *which*
+    metrics survive on a particular candidate list - that filtering happens per
+    run inside :func:`compute_exponential_consensus_ranking`, because only there
+    is it known whether e.g. GNINA actually produced a ``cnn_score``.
+
+    Contract:
+
+    * an empty/``None`` spec returns :data:`DEFAULT_ECR_WEIGHTS`;
+    * unknown metric names are **ignored with a warning**, not silently accepted
+      and not fatal - a project that pins ``--ecr-weights`` should still be able
+      to run after a metric is renamed, but it must be told the weight became a
+      no-op rather than have its ranking quietly rebalanced;
+    * negative weights are ignored with a warning (a negative ECR weight would
+      invert the metric's direction, which the rank-based formulation cannot
+      express safely);
+    * if *nothing* usable remains, fall back to :data:`DEFAULT_ECR_WEIGHTS` -
+      a run must never fail to rank because of a weights typo.
+
+    Args:
+        spec: ``"m=w,..."`` string, a mapping, or ``None``.
+        log: Optional logger for warnings (defaults to the module logger).
+
+    Returns:
+        Normalised ``{metric: weight}`` mapping summing to 1.0.
+    """
+    logger = log or _log
+    if spec is None or (isinstance(spec, str) and not spec.strip()):
+        return dict(DEFAULT_ECR_WEIGHTS)
+    if isinstance(spec, dict):
+        raw_pairs = [(str(k).strip(), v) for k, v in spec.items()]
+    else:
+        raw_pairs = []
+        for chunk in str(spec).replace(";", ",").split(","):
+            if not chunk.strip():
+                continue
+            if "=" not in chunk:
+                logger.warning(
+                    "ecr-weights: entry %r is not 'metric=weight'; ignored", chunk.strip()
+                )
+                continue
+            name, _, value = chunk.partition("=")
+            raw_pairs.append((name.strip(), value.strip()))
+
+    weights: dict[str, float] = {}
+    for name, value in raw_pairs:
+        key = str(name).strip()
+        if not key:
+            continue
+        if key not in ECR_METRIC_ALIASES:
+            logger.warning(
+                "ecr-weights: unknown metric %r ignored (known: %s)",
+                key,
+                ",".join(sorted(ECR_METRIC_ALIASES)),
+            )
+            continue
+        try:
+            weight = float(value)
+        except (TypeError, ValueError):
+            logger.warning("ecr-weights: %r weight %r is not a number; ignored", key, value)
+            continue
+        if not math.isfinite(weight) or weight < 0.0:
+            logger.warning("ecr-weights: %r weight %r is negative/non-finite; ignored", key, value)
+            continue
+        metric = ECR_METRIC_ALIASES[key]
+        weights[metric] = weights.get(metric, 0.0) + weight
+
+    if not weights or sum(weights.values()) <= 0:
+        logger.warning("ecr-weights: no usable weights in %r; falling back to defaults", spec)
+        return dict(DEFAULT_ECR_WEIGHTS)
+
+    if "affinity_mean" in weights and "affinity_corrected" in weights:
+        logger.warning(
+            "ecr-weights: both affinity_mean and affinity_corrected are weighted; "
+            "affinity_corrected is the strain-penalised form of affinity_mean, so this "
+            "counts the same binding signal twice"
+        )
+
+    total = sum(weights.values())
+    return {m: w / total for m, w in weights.items()}
+
+
+def resolve_ecr_sigma(
+    sigma_r: float | None,
+    n_candidates: int,
+    sigma_fraction: float | None = None,
+) -> float:
+    """Resolve the ECR decay scale (P1-10).
+
+    Two ways to set sigma, in priority order:
+
+    1. an explicit ``sigma_r`` (``--ecr-sigma``), used verbatim;
+    2. a *fraction* rule ``max(ECR_SIGMA_MIN, sigma_fraction * N)``.
+
+    With ``sigma_fraction=None`` the fraction defaults to
+    :data:`ECR_SIGMA_FRACTION` (0.05), which reproduces the P0 behaviour
+    ``sigma_r = max(1.0, 0.05 N)`` exactly.  The fraction is exposed so the
+    external 4,580-compound benchmark can decide whether ``0.10 N`` ranks better;
+    **this module does not preset an answer** - 0.05 stays the default until that
+    measurement says otherwise.
+    """
+    if sigma_r is not None:
+        try:
+            value = float(sigma_r)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and math.isfinite(value) and value > 0:
+            return value
+    fraction = ECR_SIGMA_FRACTION if sigma_fraction is None else sigma_fraction
+    try:
+        fraction = float(fraction)
+    except (TypeError, ValueError):
+        fraction = ECR_SIGMA_FRACTION
+    if not math.isfinite(fraction) or fraction <= 0:
+        fraction = ECR_SIGMA_FRACTION
+    return max(ECR_SIGMA_MIN, fraction * max(0, int(n_candidates)))
+
+
+def is_ecr_anchor_degraded(row: Any) -> bool:
+    """Did this row's ``anchor_match_ratio`` come from a degraded anchor verdict?
+
+    A ``typed``/``hbond`` run that lost PLIP falls back to the P0 4 Å contact rule
+    and records ``ANCHOR_MODE_DEGRADED`` in ``Alerts`` (P1-11).  The ratio itself
+    looks perfectly normal - it is simply answering a *different question* than the
+    one the caller asked.  Feeding it into the anchor weight would let a degraded
+    run outrank a genuinely typed one on a metric the degraded run never measured,
+    so ECR drops the metric for those rows (see
+    ``compute_exponential_consensus_ranking``).
+    """
+    alerts = None
+    if isinstance(row, dict):
+        alerts = row.get("alerts")
+    else:
+        alerts = getattr(row, "alerts", None)
+    try:
+        for alert in alerts or ():
+            if str(alert).startswith(ECR_ANCHOR_DEGRADED_ALERT):
+                return True
+    except TypeError:
+        return False
+    return False
+
+
 def compute_exponential_consensus_ranking(
     candidate_rows: list[Any],
     weights: dict[str, float] | None = None,
     sigma_r: float | None = None,
+    sigma_fraction: float | None = None,
 ) -> list[Any]:
-    """Computes Exponential Consensus Ranking (ECR) across heterogeneous scoring metrics.
+    """Computes Exponential Consensus Ranking (ECR) across heterogeneous metrics.
 
     Formula:
         ECR(i) = sum_m w_m * exp(-r_{i,m} / sigma_r)
-        sigma_r = max(1.0, 0.05 * N)
+        sigma_r = max(1.0, 0.05 * N)      (default rule; see :func:`resolve_ecr_sigma`)
+
+    Weights are normalised over the metrics that are **actually present** on the
+    candidate set, so a run without GNINA still ranks on three metrics instead of
+    silently discounting a permanent 0.2 for ``cnn_score``.
+
+    Missing values: a metric absent on a row gives that row the worst rank for
+    that metric only.  Two P1 refinements matter here:
+
+    * a ``None`` in any of the P1-11 ``PLIP_*`` counters is "not measured" and is
+      never coerced to 0 - they are not ECR metrics in the default set, and
+      :func:`parse_ecr_weights` refuses names outside :data:`ECR_METRIC_ALIASES`,
+      so an unmeasured PLIP count cannot leak into the ranking;
+    * ``anchor_match_ratio`` is dropped for rows carrying
+      ``ANCHOR_MODE_DEGRADED`` (P1-11).  Such a row's ratio is a *contact* verdict
+      produced after the requested typed/hbond semantics were lost; the number is
+      real but answers a different question, so scoring it against genuinely typed
+      rows would reward the degraded run for the very failure it is reporting.
 
     Args:
         candidate_rows: List of objects (e.g. ScreeningCandidateRow) or dicts.
-        weights: Optional mapping of metric name to weight.
-        sigma_r: Optional decay scale parameter. Defaults to max(1.0, 0.05 * N).
+        weights: Metric -> weight mapping.  Defaults to
+            :data:`DEFAULT_ECR_WEIGHTS`; use :func:`parse_ecr_weights` to turn a
+            ``--ecr-weights`` string into this form.  Unknown keys are ignored.
+        sigma_r: Explicit decay scale; overrides the fraction rule.
+        sigma_fraction: Fraction *N* used when ``sigma_r`` is None.  ``None`` keeps
+            the P0 0.05 rule; P2's external benchmark may test 0.10.
 
     Returns:
         List of candidate rows sorted descending by ecr_score, with ecr_score
@@ -856,12 +1239,12 @@ def compute_exponential_consensus_ranking(
         return []
 
     n_candidates = len(candidate_rows)
-    if sigma_r is None:
-        sigma_r = max(1.0, 0.05 * n_candidates)
+    sigma_r = resolve_ecr_sigma(sigma_r, n_candidates, sigma_fraction)
 
     metric_directions = {
         "affinity_mean": False,
         "affinity": False,
+        "affinity_corrected": False,
         "strain_energy": False,
         "sile": True,
         "le": True,
@@ -873,12 +1256,7 @@ def compute_exponential_consensus_ranking(
     }
 
     if weights is None:
-        weights = {
-            "affinity_mean": 0.3,
-            "sile": 0.3,
-            "cnn_score": 0.2,
-            "anchor_match_ratio": 0.2,
-        }
+        weights = dict(DEFAULT_ECR_WEIGHTS)
 
     def _get_val(row: Any, key: str) -> Any:
         if isinstance(row, dict):
@@ -891,17 +1269,41 @@ def compute_exponential_consensus_ranking(
         else:
             setattr(row, key, val)
 
+    # Per-row usability, not per-set presence: a metric is usable on a row only if
+    # the row carries a value *and* (for anchor) the verdict was not degraded.
+    def _row_has_metric(row: Any, metric: str) -> bool:
+        if _get_val(row, metric) is None:
+            return False
+        return not (metric == "anchor_match_ratio" and is_ecr_anchor_degraded(row))
+
     # Filter weights to metrics present on at least some candidates
     active_weights: dict[str, float] = {}
     for m, w in weights.items():
-        if any(_get_val(r, m) is not None for r in candidate_rows):
-            active_weights[m] = float(w)
+        if any(_row_has_metric(r, m) for r in candidate_rows):
+            try:
+                weight = float(w)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(weight) or weight < 0.0:
+                continue
+            active_weights[m] = weight
 
     if not active_weights:
         for m in ("affinity_mean", "affinity", "sile"):
-            if any(_get_val(r, m) is not None for r in candidate_rows):
+            if any(_row_has_metric(r, m) for r in candidate_rows):
                 active_weights[m] = 1.0
                 break
+
+    if not active_weights:
+        # Nothing rankable at all: keep the rows, but say so instead of exploding.
+        _log.warning(
+            "ECR: no rankable metric on %d candidate(s); ecr_score=0, order unchanged",
+            n_candidates,
+        )
+        for rank_idx, r in enumerate(candidate_rows, start=1):
+            _set_val(r, "ecr_score", 0.0)
+            _set_val(r, "ecr_rank", rank_idx)
+        return candidate_rows
 
     total_w = sum(active_weights.values())
     if total_w <= 0:
@@ -915,11 +1317,13 @@ def compute_exponential_consensus_ranking(
         higher_is_better = metric_directions.get(m, True)
         vals = []
         for r in candidate_rows:
-            v = _get_val(r, m)
-            if v is None:
+            if not _row_has_metric(r, m):
                 vals.append(-1e9 if higher_is_better else 1e9)
             else:
-                vals.append(float(v))
+                try:
+                    vals.append(float(_get_val(r, m)))
+                except (TypeError, ValueError):
+                    vals.append(-1e9 if higher_is_better else 1e9)
         ranks_by_metric[m] = _rank_array(np.array(vals), higher_is_better)
 
     # Calculate ECR score
