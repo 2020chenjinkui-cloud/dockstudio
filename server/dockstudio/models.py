@@ -871,6 +871,41 @@ def format_anchor_motif_group(group: AnchorMotifGroup) -> str:
     return f"{prefix}={body}"
 
 
+def parse_flex_residues(specs: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Normalise flexible side-chain specs into ``['CHAIN:RESNUM', ...]`` (max 10).
+
+    Accepts both ``'A:131'`` (``prepare_flex_variant`` native syntax) and
+    ``'LYS131:A'`` (matching ``--anchor-residues``), normalising both to
+    ``'A:131'``.
+    """
+    if specs is None:
+        return []
+    if isinstance(specs, str):
+        chunks = [c.strip() for c in specs.replace(";", ",").split(",") if c.strip()]
+    else:
+        chunks = [str(c).strip() for c in specs if str(c).strip()]
+    out: list[str] = []
+    for chunk in chunks:
+        if ":" not in chunk:
+            raise ValueError(
+                f"invalid flex residue {chunk!r}; expected 'CHAIN:RESNUM' (A:131) or 'RESNUM:CHAIN' (LYS131:A)"
+            )
+        left, right = (p.strip().upper() for p in chunk.split(":", 1))
+        if len(left) == 1 and left.isalnum() and re.fullmatch(r"\d+[A-Z]?", right):
+            norm = f"{left}:{right}"
+        elif len(right) == 1 and right.isalnum() and re.fullmatch(r"[A-Z]{2,4}\d+[A-Z]?", left):
+            m = re.fullmatch(r"[A-Z]{2,4}(\d+[A-Z]?)", left)
+            assert m is not None
+            norm = f"{right}:{m.group(1)}"
+        else:
+            raise ValueError(f"invalid flex residue {chunk!r}; expected 'A:131' or 'LYS131:A'")
+        if norm not in out:
+            out.append(norm)
+    if len(out) > 10:
+        raise ValueError(f"at most 10 flexible residues supported, got {len(out)}")
+    return out
+
+
 class ScreeningConfig(BaseModel):
     """三级漏斗高通量虚拟筛选配置。"""
 
@@ -1026,6 +1061,10 @@ class ScreeningConfig(BaseModel):
     enable_gnina_rescore: bool = True  # 启用 GNINA CNN 正交重打分 (GPU 可用时)
     engine: str = "vina"  # 首选引擎
     cpu: int = Field(default_factory=_default_cpu)
+    #: Multi-tenant GPU pinning (P2-14): e.g. ``"0"`` -> ``CUDA_VISIBLE_DEVICES=0``.
+    gpu_id: str | None = None
+    #: Flexible side-chain residues (P2-13): normalised ``["A:131", "A:247"]``.
+    flex_residues: list[str] = Field(default_factory=list)
     #: PoseCheck gate (P0a-4, plan v2 §三).  ``"error"`` (default) blocks a candidate
     #: whose pose carries a *bond-length* issue (PoseBusters ``bond_length(s)`` /
     #: builtin ``bond_length`` rule) from Tier 3 and from the final table; every

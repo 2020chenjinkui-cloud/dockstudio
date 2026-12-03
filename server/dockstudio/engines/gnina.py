@@ -18,6 +18,7 @@ from ..logging import get_logger
 from ..models import DockingError, EngineUnavailableError, Pose
 from ..prep.macrocycle import pdbqt_glue_atom_types
 from .base import GNINA_CNN_MISSING, EngineManifest, marker
+from .cuda_env import gpu_engine_env
 from .vina import VinaEngine, _key_lines
 
 log = get_logger("engines.gnina")
@@ -147,6 +148,14 @@ class GninaEngine(VinaEngine):
         platforms=["linux"],
         homepage="https://github.com/gnina/gnina",
     )
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        """P2-14: put the pip ``nvidia-*-cu12`` libraries on ``LD_LIBRARY_PATH``.
+
+        ``None`` (inherit the parent environment untouched) when no such wheel
+        directory exists, so hosts with a system-wide CUDA keep their behaviour.
+        """
+        return gpu_engine_env()
 
     def _binary(self) -> Path:
         if platform.system() != "Linux":

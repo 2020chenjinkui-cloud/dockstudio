@@ -16,6 +16,7 @@ from ..logging import get_logger
 from ..models import Box, DockingError, DockParams, DockResult, EngineUnavailableError
 from ..prep.macrocycle import pdbqt_glue_atom_types
 from .base import EngineManifest, validate_receptor_file
+from .cuda_env import gpu_engine_env
 from .vina import VinaEngine, _key_lines, annotate_error, parse_vina_out
 
 log = get_logger("engines.unidock")
@@ -94,6 +95,10 @@ class UniDockEngine(VinaEngine):
         platforms=["linux"],
         homepage="https://github.com/dptech-corp/Uni-Dock",
     )
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        """P2-14: forward discovered pip CUDA libraries on ``LD_LIBRARY_PATH``."""
+        return gpu_engine_env()
 
     def _binary(self) -> Path:
         if platform.system() != "Linux":

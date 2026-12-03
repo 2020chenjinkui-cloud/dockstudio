@@ -14,6 +14,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 # 导入顺序是刻意的：Linux 上 openbabel 的插件/符号解析与 rdkit 存在加载顺序约束，
 # 必须 rdkit 先加载；isort 若重排会破坏该约束，故用 isort: off 固定本段顺序。
@@ -24,9 +25,86 @@ from rdkit.Chem.MolStandardize import rdMolStandardize as _rdMolStandardize  # n
 from openbabel import openbabel as ob
 # isort: on
 
+from ..analysis.receptor_profile import METAL_ELEMENTS, profile_receptor
 from ..degradation import LEDGER
 from ..logging import get_logger
 from ..models import Box, CocrystalLigand, PreparationError, PreparedReceptor
+
+_KEEP_METALS_MODES = frozenset({"none", "auto", "all"})
+
+
+def _ad4_metal_type(element: str) -> str:
+    el = element.strip().upper()
+    if len(el) >= 2:
+        return f"{el[0]}{el[1].lower()}"
+    return el
+
+
+def _append_kept_metals_to_pdbqt(
+    pdbqt_path: Path,
+    records: list[_PdbRecord],
+    cofactor_profile: dict[str, Any],
+    keep_metals: str,
+) -> list[str]:
+    """Append selected crystallographic metal HETATMs to ``receptor.pdbqt``."""
+    mode = (keep_metals or "none").strip().lower()
+    if mode == "none":
+        return []
+    metals = list(cofactor_profile.get("metals") or [])
+    if not metals:
+        return []
+    if mode == "all":
+        wanted_labels = {str(m["label"]) for m in metals}
+    else:
+        wanted_labels = {
+            str(m["label"])
+            for m in metals
+            if m.get("in_pocket_margin")
+            or (
+                m.get("min_dist_to_ligand_A") is not None and float(m["min_dist_to_ligand_A"]) < 3.0
+            )
+        }
+    if not wanted_labels:
+        return []
+
+    kept_lines: list[str] = []
+    kept_labels: list[str] = []
+    for r in records:
+        if r.record != "HETATM":
+            continue
+        if r.resname not in METAL_ELEMENTS and r.element not in METAL_ELEMENTS:
+            continue
+        try:
+            rnum = int(r.resseq)
+        except ValueError:
+            rnum = 0
+        lbl = f"{r.resname} {r.chain} {rnum}"
+        if lbl not in wanted_labels:
+            continue
+        ad4_type = _ad4_metal_type(r.element or r.resname)
+        base_line = r.line[:66].ljust(66)
+        # Keep PDB cols 1-66 + PDBQT partial charge (+2.000 / 1.000 cols 67-76) + AD4 type
+        pdbqt_line = f"{base_line}    +2.000 {ad4_type:<2}"
+        kept_lines.append(pdbqt_line)
+        kept_labels.append(lbl)
+
+    if not kept_lines:
+        return []
+
+    existing = pdbqt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if existing and existing[-1].strip() == "END":
+        body = existing[:-1]
+        trailing_end = ["END"]
+    else:
+        body = existing
+        trailing_end = []
+    pdbqt_path.write_text(
+        "\n".join(body + kept_lines + trailing_end) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return kept_labels
+
 
 log = get_logger("prep.receptor")
 
@@ -900,6 +978,7 @@ def prepare_receptor(
     allow_bad_res: bool = False,
     strict_receptor: bool = True,
     chain: str | None = None,
+    keep_metals: str = "none",
 ) -> PreparedReceptor:
     """Prepare an uploaded PDB receptor: clean, protonate, write PDBQT.
 
@@ -931,12 +1010,42 @@ def prepare_receptor(
     if his_states is not None and not his_states.strip():
         his_states = None
 
+    keep_metals_mode = (keep_metals or "none").strip().lower()
+    if keep_metals_mode not in _KEEP_METALS_MODES:
+        raise PreparationError(f"未知 --keep-metals 策略 {keep_metals!r}；仅支持 none|auto|all")
+
     warnings: list[str] = []
     receptor_id = _short_id()
     rec_dir = out_dir / receptor_id
     rec_dir.mkdir(parents=True, exist_ok=True)
 
-    (rec_dir / "original.pdb").write_bytes(content)
+    original_pdb_path = rec_dir / "original.pdb"
+    original_pdb_path.write_bytes(content)
+
+    cofactor_profile: dict[str, Any] = {}
+    try:
+        cofactor_profile = profile_receptor(
+            original_pdb_path,
+            box_center=box.center if box is not None else None,
+            box_size=box.size if box is not None else None,
+            chain=chain,
+        )
+        cofactor_profile["keep_metals"] = keep_metals_mode
+        cofactor_profile["kept_metals"] = []
+        (rec_dir / "receptor_cofactors.json").write_text(
+            json.dumps(cofactor_profile, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        if cofactor_profile.get("warnings"):
+            warnings = list(cofactor_profile["warnings"]) + warnings
+        if cofactor_profile.get("severity") == "critical":
+            LEDGER.record(
+                "RECEPTOR_COFACTOR_CRITICAL",
+                "; ".join(cofactor_profile.get("warnings") or [])[:240],
+                origin="prep.receptor.prepare_receptor",
+            )
+    except Exception as exc:  # 降级兜底: profiling never blocks prep
+        log.warning("Receptor cofactor profiling skipped: %s", exc)
     try:
         text = content.decode("utf-8", errors="replace")
     except Exception as exc:
@@ -1258,6 +1367,20 @@ def prepare_receptor(
             "RECEPTOR_HD_ZERO",
             f"receptor PDBQT has 0 polar hydrogens; accepted (--no-strict-receptor): {pdbqt_path}",
             origin="prep.receptor.prepare_receptor",
+        )
+
+    kept_metals = _append_kept_metals_to_pdbqt(
+        pdbqt_path, records, cofactor_profile, keep_metals_mode
+    )
+    if kept_metals:
+        warnings.insert(
+            0,
+            f"KEEP_METALS ({keep_metals_mode}): 已在 receptor.pdbqt 中保留金属离子 {', '.join(kept_metals)}",
+        )
+        cofactor_profile["kept_metals"] = kept_metals
+        (rec_dir / "receptor_cofactors.json").write_text(
+            json.dumps(cofactor_profile, indent=2, ensure_ascii=False),
+            encoding="utf-8",
         )
 
     return PreparedReceptor(

@@ -80,6 +80,7 @@ from ..engines.base import (
     BaseEngine,
     marker,
 )
+from ..engines.cuda_env import apply_gpu_id
 from ..engines.unidock import search_mode_for_exhaustiveness
 from ..engines.vina import VinaEngine
 from ..logging import get_logger
@@ -94,9 +95,11 @@ from ..models import (
     DockResult,
     PreparedLibrary,
     PreparedLigand,
+    PreparedReceptor,
     ScreeningCandidateRow,
     ScreeningConfig,
     ScreeningFunnelReport,
+    parse_flex_residues,
     parse_typed_anchor,
 )
 from ..prep.macrocycle import (
@@ -2762,10 +2765,14 @@ class ScreeningRunner:
         self.out_dir = Path(out_path)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.protein_pdb = Path(protein_pdb) if protein_pdb else None
+        raw_flex = kwargs.get("flex_pdbqt")
+        self.flex_pdbqt: Path | None = Path(raw_flex) if raw_flex else None
         self.resume = resume
         self.cpu_per_job = max(1, cpu_per_job)
         self.batch_size = max(1, batch_size)
         self.callback = callback
+        if getattr(self.config, "gpu_id", None) is not None:
+            apply_gpu_id(self.config.gpu_id)
         # Cooperative cancellation (``cancel()``): graceful early wrap-up, the
         # report is returned normally so the caller keeps the partial results.
         self._cancel_requested = False
@@ -2837,6 +2844,8 @@ class ScreeningRunner:
             self.engine = found_engine if found_engine is not None else VinaEngine()
         else:
             self.engine = engine
+
+        self._init_flex_receptor()
 
         # Checkpoint manager
         self.checkpoint = CheckpointManager(self.out_dir / "checkpoint.jsonl")
@@ -3311,6 +3320,7 @@ class ScreeningRunner:
                         box,
                         params,
                         sub_dir,
+                        flex_pdbqt=self.flex_pdbqt,
                     )
                 except Exception as exc:  # one routed ligand must not kill the batch
                     log.warning("Routed docking failed for %s: %s", lig.id, exc)
@@ -3340,6 +3350,8 @@ class ScreeningRunner:
         ``dock_batch`` in ``self.batch_size`` chunks (P1-4).
         """
         if not getattr(self.engine.manifest, "supports_batch_ligands", False):
+            return False
+        if getattr(self, "flex_pdbqt", None) is not None:
             return False
         if not hasattr(self.engine, "dock_batch"):
             return False
@@ -5771,6 +5783,61 @@ class ScreeningRunner:
     # Execution Helpers
     # -----------------------------------------------------------------------
 
+    def _init_flex_receptor(self) -> None:
+        """Prepare a flexible-residue PDBQT variant when ``config.flex_residues`` is set."""
+        raw_specs = list(getattr(self.config, "flex_residues", None) or [])
+        if not raw_specs or self.flex_pdbqt is not None:
+            return
+        parsed_specs = parse_flex_residues(raw_specs)
+        if not parsed_specs:
+            return
+
+        candidate_protein = self.receptor_pdbqt.parent / "receptor_protein.pdb"
+        source_pdb: Path | None = None
+        if candidate_protein.is_file():
+            source_pdb = candidate_protein
+        elif self.protein_pdb is not None and self.protein_pdb.is_file():
+            source_pdb = self.protein_pdb
+        else:
+            raise ValueError(
+                "启用 --flex-residues 需要蛋白 PDB (receptor_protein.pdb 或 --protein-pdb)；"
+                f"当前受体目录缺少: {candidate_protein}"
+            )
+
+        base_dir = source_pdb.parent
+        orig_pdb = base_dir / "original.pdb"
+        if not candidate_protein.is_file() or not orig_pdb.is_file():
+            staged = self.out_dir / "_flex_base"
+            staged.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_pdb, staged / "original.pdb")
+            shutil.copy2(source_pdb, staged / "receptor_protein.pdb")
+            base_dir = staged
+
+        text = (base_dir / "receptor_protein.pdb").read_text(encoding="utf-8", errors="replace")
+        chains = sorted(
+            {
+                (line[21:22].strip() or "_")
+                for line in text.splitlines()
+                if line.startswith("ATOM  ") and len(line) >= 22
+            }
+        )
+        base_rec = PreparedReceptor(
+            id="screen_base",
+            pdbqt_path=str(self.receptor_pdbqt),
+            original_path=str(base_dir / "original.pdb"),
+            chains=chains or ["A"],
+        )
+        from ..prep.receptor import prepare_flex_variant
+
+        variant = prepare_flex_variant(base_rec, parsed_specs, self.out_dir / "_flex_variant")
+        self.receptor_pdbqt = Path(variant.pdbqt_path)
+        self.flex_pdbqt = Path(variant.flex_pdbqt_path) if variant.flex_pdbqt_path else None
+        log.info(
+            "Prepared flexible receptor variant %s for residues=%s",
+            variant.id,
+            ",".join(parsed_specs),
+        )
+
     def _dock_single_safe(
         self,
         lig: PreparedLigand,
@@ -5800,6 +5867,7 @@ class ScreeningRunner:
                 box,
                 params,
                 work_dir,
+                flex_pdbqt=self.flex_pdbqt,
             )
         except Exception as exc:
             return DockResult(
@@ -5965,6 +6033,8 @@ class ScreeningRunner:
             f"tcm_track_quota = {float(getattr(self.config, 'tcm_track_quota', 0.0) or 0.0):g}\n"
             f"enable_plip_tier3 = {1 if getattr(self.config, 'enable_plip_tier3', False) else 0}\n"
             f"plip_tier3_top_n = {int(getattr(self.config, 'plip_tier3_top_n', 0) or 0)}\n"
+            f"gpu_id = {getattr(self.config, 'gpu_id', None) or ''}\n"
+            f"flex_residues = {','.join(getattr(self.config, 'flex_residues', None) or [])}\n"
         )
 
     def _finalize_report(

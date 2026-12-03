@@ -24,6 +24,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ...analysis.export import _split_models
+from ...analysis.report import _WEBGL_TROUBLESHOOT_ZH, find_3dmol_bundle
 from ...config import get_settings
 from ...core.project import ProjectStore
 from ..ui import (
@@ -42,7 +43,7 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DockStudio 3D Micro Viewer - __TITLE__</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.0.4/3Dmol-min.js"></script>
+  __THREEDMOL_SCRIPT__
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -170,6 +171,13 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
 
     window.addEventListener('DOMContentLoaded', () => {
       const container = document.getElementById('viewport');
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+      if (!gl || typeof $3Dmol === 'undefined') {
+        document.getElementById('status-display').textContent = 'WebGL 不可用';
+        container.innerHTML = `<div style="padding:88px 24px 24px;color:#fbbf24;font-size:14px;">__WEBGL_MSG__</div>`;
+        return;
+      }
       viewer = $3Dmol.createViewer(container, { backgroundColor: '#18181B' });
 
       // 1. Load Receptor
@@ -302,7 +310,16 @@ def build_viewer_html(
         options.append(f'<option value="{i}">Pose #{i + 1}</option>')
     options_html = "\n      ".join(options) if options else '<option value="0">默认构象</option>'
 
+    bundle = find_3dmol_bundle()
+    if bundle is not None:
+        js_inline = bundle.read_text(encoding="utf-8", errors="replace").replace("</", "<\\/")
+        script_tag = f"<script>{js_inline}</script>"
+    else:
+        script_tag = '<script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.0.4/3Dmol-min.js"></script>'
+
     html = _VIEWER_HTML_TEMPLATE
+    html = html.replace("__THREEDMOL_SCRIPT__", script_tag)
+    html = html.replace("__WEBGL_MSG__", _WEBGL_TROUBLESHOOT_ZH)
     html = html.replace("__TITLE__", title)
     html = html.replace("__SUBTITLE__", subtitle)
     html = html.replace("__POSE_OPTIONS__", options_html)

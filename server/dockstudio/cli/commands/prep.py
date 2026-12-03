@@ -67,6 +67,12 @@ def add_receptor_prep_args(parser: argparse.ArgumentParser) -> None:
         help="keep only this protein chain (and the co-crystal ligands on it) before cleaning; "
         "an unknown chain is a hard error listing the available chains",
     )
+    g.add_argument(
+        "--keep-metals",
+        choices=("none", "auto", "all"),
+        default="none",
+        help="metal cofactor policy (writes receptor_cofactors.json and critical warnings)",
+    )
 
 
 def _parse_box(center: str | None, size: str | None) -> Box | None:
@@ -92,6 +98,7 @@ def receptor_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "allow_bad_res": bool(getattr(args, "allow_bad_res", False)),
         "strict_receptor": bool(getattr(args, "strict_receptor", True)),
         "chain": getattr(args, "chain", None),
+        "keep_metals": getattr(args, "keep_metals", "none"),
     }
 
 
@@ -161,6 +168,7 @@ def run_prep_receptor_interactive(
     box: Box | None = None,
     allow_bad_res: bool = False,
     chain: str | None = None,
+    keep_metals: str = "none",
 ) -> tuple[Path, Any]:
     """Interactive receptor preparation wizard.
 
@@ -183,6 +191,7 @@ def run_prep_receptor_interactive(
         allow_bad_res=allow_bad_res,
         strict_receptor=strict_receptor,
         chain=chain,
+        keep_metals=keep_metals,
     )
     return pdb_path, receptor
 

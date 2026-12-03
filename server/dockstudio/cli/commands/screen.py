@@ -49,6 +49,7 @@ from ...config import get_settings
 from ...core.orchestrator import PrepareRegistry
 from ...core.screen_runner import ScreeningProgressEvent, ScreeningRunner
 from ...engines import available_engines, get_engine
+from ...engines.cuda_env import apply_gpu_id, parse_gpu_id
 from ...logging import get_logger
 from ...models import (
     ANCHOR_MODES,
@@ -67,6 +68,7 @@ from ...models import (
     ScreeningConfig,
     format_anchor_motif_group,
     parse_anchor_motifs,
+    parse_flex_residues,
     parse_typed_anchors,
 )
 from ...prep.library import DEFAULT_PHYSIOLOGICAL_PH, prepare_library
@@ -604,6 +606,8 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
     if _anchor_mode == "typed" and not _anchor_typed:
         raise ValueError("anchor_mode=typed requires at least one anchor_typed entry")
     _plip_top_n = resolve_plip_tier3_top_n(overrides.get("plip_tier3_top_n"))
+    _gpu_id = apply_gpu_id(overrides.get("gpu_id"))
+    _flex_residues = parse_flex_residues(overrides.get("flex_residues"))
     settings = get_settings()
     registry = PrepareRegistry(settings)
 
@@ -1076,6 +1080,8 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             # P0b-6: constructor argument, so Pydantic's Literal validates it even
             # without validate_assignment (programmatic callers included).
             macrocycle_mode=macrocycle_mode,
+            gpu_id=_gpu_id,
+            flex_residues=_flex_residues,
         )
         # P0a-4 bond-length gate (CLI flag through **overrides; default "error").
         config.posecheck_gate = str(overrides.get("posecheck_gate") or "error").lower()
@@ -1589,6 +1595,9 @@ def run_screen_headless(
     ecr_profile: str | None = None,
     tcm_track: str = DEFAULT_TCM_TRACK,
     tcm_track_quota: float | None = None,
+    # P2-13/14: multi-tenant GPU isolation & flexible pocket side chains.
+    gpu_id: str | None = None,
+    flex_residues: str | list[str] | None = None,
 ) -> int:
     """Executes high-throughput screening in non-interactive headless mode."""
     # P0b-6/7: validate before touching the filesystem/engine so a programmatic
@@ -1614,6 +1623,8 @@ def run_screen_headless(
     resolved_ecr_profile = resolve_ecr_profile(ecr_profile, tcm_mode=tcm_mode)
     resolved_tcm_track = resolve_tcm_track(tcm_track)
     resolved_tcm_quota = resolve_tcm_track_quota(tcm_track_quota, tcm_mode=tcm_mode)
+    resolved_gpu_id = apply_gpu_id(gpu_id)
+    resolved_flex_residues = parse_flex_residues(flex_residues)
     settings = get_settings()
     registry = PrepareRegistry(settings)
     prep_workers = resolve_prep_workers(prep_workers)
@@ -1738,6 +1749,8 @@ def run_screen_headless(
         cpu=total_cpu,
         # P0b-6: constructor argument -> Literal validation on every entry path.
         macrocycle_mode=macrocycle_mode,
+        gpu_id=resolved_gpu_id,
+        flex_residues=resolved_flex_residues,
     )
     # P0a-4: set after the constructor block so the option stays an independent
     # hunk (the funnel options above are owned by P0a-2).
@@ -2214,6 +2227,19 @@ def run_screen_headless(
     default=None,
     help="dual 模式下糖苷赛道保底配额比例 (0-1; --tcm-mode 默认 0.5)",
 )
+@click.option(
+    "--gpu-id",
+    type=str,
+    default=None,
+    callback=lambda ctx, param, value: parse_gpu_id(value),
+    help="多租户 GPU 隔离 ID (如 0 或 0,1; 写入 CUDA_VISIBLE_DEVICES)",
+)
+@click.option(
+    "--flex-residues",
+    type=str,
+    default=None,
+    help="柔性侧链对接残基列表 (如 'A:181,A:247', 最多 10 个)",
+)
 def screen_cli(
     receptor: Path | None,
     library: Path | None,
@@ -2265,6 +2291,8 @@ def screen_cli(
     ecr_profile: str | None,
     tcm_track: str,
     tcm_track_quota: float | None,
+    gpu_id: str | None,
+    flex_residues: str | None,
 ) -> int:
     """Click entrypoint for `/screen` command."""
     try:
@@ -2330,6 +2358,8 @@ def screen_cli(
                 ecr_profile=ecr_profile,
                 tcm_track=tcm_track,
                 tcm_track_quota=tcm_track_quota,
+                gpu_id=gpu_id,
+                flex_residues=flex_residues,
             )
             if rc != 0:
                 sys.exit(rc)
@@ -2372,6 +2402,8 @@ def screen_cli(
             ecr_profile=ecr_profile,
             tcm_track=tcm_track,
             tcm_track_quota=tcm_track_quota,
+            gpu_id=gpu_id,
+            flex_residues=flex_residues,
         )
         if rc != 0:
             sys.exit(rc)

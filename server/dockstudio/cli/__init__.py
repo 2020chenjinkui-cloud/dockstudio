@@ -202,6 +202,57 @@ def _build_parser() -> argparse.ArgumentParser:
     # 10. agent
     sub.add_parser("agent", help="启动交互式 REPL 智能体")
 
+    # 11. doctor (P2-14)
+    doc_p = sub.add_parser("doctor", help="环境与 GPU 隔离/依赖自检")
+    doc_p.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    # 12. cross-validate (P2-13)
+    cv_p = sub.add_parser("cross-validate", help="多构象筛选结果跨表一致性对比")
+    cv_p.add_argument(
+        "--run", action="append", required=True, help="运行条目 LABEL=PATH (可重复指定)"
+    )
+    cv_p.add_argument("--out", default="cross_validation", help="输出目录 (默认 cross_validation)")
+    cv_p.add_argument("--top-n", type=int, default=10, help="Top-N 重叠截断 (默认 10)")
+    cv_p.add_argument("--max-spread", type=float, default=1.0, help="打分最大波动容忍 (kcal/mol)")
+    cv_p.add_argument("--json", action="store_true", help="输出 JSON 汇总")
+
+    # 13. export-md (P2-15)
+    ex_p = sub.add_parser("export-md", help="导出 MD 准备包与 residue_mapping.json")
+    ex_p.add_argument("--receptor", required=True, help="受体 PDB 文件")
+    ex_p.add_argument("--ligands", nargs="+", required=True, help="候选配体 SDF 文件列表")
+    ex_p.add_argument("--out", required=True, help="MD 导出目录")
+    ex_p.add_argument("--chain", default=None, help="限定受体链 ID")
+    ex_p.add_argument(
+        "--posecheck-gate",
+        choices=["error", "warn"],
+        default="error",
+        help="PoseCheck 键长门禁策略 (默认 error 阻断)",
+    )
+    ex_p.add_argument("--json", action="store_true", help="输出 JSON manifest")
+
+    # 14. md-analyze (P2-15 / §9.2.6)
+    md_p = sub.add_parser("md-analyze", help="MD 稳定性全局/结构域核心双口径后处理")
+    md_p.add_argument("--rmsf", required=True, help="C-alpha RMSF CSV (ca_rmsf.csv)")
+    md_p.add_argument("--timeseries", default=None, help="时间序列 RMSD/Rg CSV (timeseries.csv)")
+    md_p.add_argument("--core", default="102-367", help="核心结构域残基范围 (默认 102-367)")
+    md_p.add_argument(
+        "--exclude", default="250-285", help="核心区中剔除的无序 loop 范围 (默认 250-285)"
+    )
+    md_p.add_argument("--hinge", default="178-181", help="Hinge 残基范围 (默认 178-181)")
+    md_p.add_argument("--window", default="10-20", help="统计时间窗口 ns (默认 10-20)")
+    md_p.add_argument("--mapping", default=None, help="residue_mapping.json 路径")
+    md_p.add_argument("--json", action="store_true", help="输出 JSON 报告")
+
+    # 15. report (P3-16)
+    rep_p = sub.add_parser("report", help="生成离线 Top-N 3D 审阅页面与 PyMOL 脚本")
+    rep_p.add_argument("run_dir", help="筛选产出目录路径")
+    rep_p.add_argument("--offline-viewer", action="store_true", help="构建自包含离线 3D 审阅包")
+    rep_p.add_argument("--out", default=None, help="输出目录 (默认 <run_dir>/review_bundle)")
+    rep_p.add_argument("--top-n", type=int, default=20, help="展示 Top-N 候选数 (默认 20)")
+    rep_p.add_argument("--cocrystal", default=None, help="共晶配体参考文件 (SDF/PDB)")
+    rep_p.add_argument("--pse", action="store_true", help="若可用则调用 headless PyMOL 导出 .pse")
+    rep_p.add_argument("--json", action="store_true", help="输出 JSON 结果")
+
     return parser
 
 
@@ -322,6 +373,109 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         target_path = Path(args.path).expanduser().resolve()
         return run_view(target_path, port=args.port, ascii_mode=args.ascii)
+
+    if args.command == "doctor":
+        from .commands.doctor import run_doctor
+
+        return run_doctor(json_output=bool(args.json))
+
+    if args.command == "cross-validate":
+        import json
+
+        from ..analysis.cross_validate import build_cross_matrix, load_run_table, write_cross_matrix
+
+        tables = []
+        for spec in args.run:
+            if "=" not in spec:
+                print(f"参数错误: --run 需要 LABEL=PATH 格式，收到 {spec!r}", file=sys.stderr)
+                return 2
+            label, raw_path = spec.split("=", 1)
+            tables.append(load_run_table(label.strip(), Path(raw_path).expanduser().resolve()))
+        matrix, summary = build_cross_matrix(
+            tables, top_n=args.top_n, max_affinity_spread=args.max_spread
+        )
+        csv_p, json_p = write_cross_matrix(matrix, summary, Path(args.out).expanduser().resolve())
+        if args.json:
+            print(
+                json.dumps(
+                    {"csv_path": str(csv_p), "json_path": str(json_p), "summary": summary},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"cross-validate complete: {csv_p} ({len(matrix)} ligands)")
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "export-md":
+        import json
+
+        from ..analysis.md_export import export_md_bundle
+        from ..models import DockingError
+
+        try:
+            manifest = export_md_bundle(
+                Path(args.receptor).expanduser().resolve(),
+                [Path(p).expanduser().resolve() for p in args.ligands],
+                Path(args.out).expanduser().resolve(),
+                chain=args.chain,
+                gate=args.posecheck_gate,
+            )
+        except DockingError as exc:
+            print(f"MD 导出被阻断: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"export-md complete: ok={manifest['n_ligands_ok']} "
+                f"blocked={manifest['n_ligands_blocked']} offset={manifest['residue_offset']}"
+            )
+        return 0
+
+    if args.command == "md-analyze":
+        import json
+
+        from ..analysis.md_qc import analyze_md, format_md_report, parse_range
+
+        win_parts = [p.strip() for p in str(args.window).replace(",", "-").split("-") if p.strip()]
+        window_ns = (float(win_parts[0]), float(win_parts[-1])) if len(win_parts) >= 2 else None
+        report = analyze_md(
+            Path(args.rmsf).expanduser().resolve(),
+            Path(args.timeseries).expanduser().resolve() if args.timeseries else None,
+            core_range=parse_range(args.core),
+            core_exclude=parse_range(args.exclude) if args.exclude else None,
+            hinge_range=parse_range(args.hinge),
+            window_ns=window_ns,
+            residue_mapping=Path(args.mapping).expanduser().resolve() if args.mapping else None,
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_md_report(report))
+        return 0
+
+    if args.command == "report":
+        import json
+
+        from ..analysis.report import build_offline_review_bundle
+
+        info = build_offline_review_bundle(
+            Path(args.run_dir).expanduser().resolve(),
+            Path(args.out).expanduser().resolve() if args.out else None,
+            top_n=args.top_n,
+            cocrystal_path=Path(args.cocrystal).expanduser().resolve() if args.cocrystal else None,
+            export_pse=bool(args.pse),
+        )
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"report complete: {info['hit_viewer_html']} (hits={info['n_hits']}, "
+                f"inlined_3dmol={info['inlined_3dmol']}, pml={info['pymol_script']})"
+            )
+        return 0
 
     parser.print_help()
     return 2

@@ -105,6 +105,8 @@ SCREEN_CLI_OPTIONS: tuple[tuple[str, str], ...] = (
     ("-o", "筛选产出与交付包目录 (简写)"),
     ("--enable-gnina-rescore", "Tier 3 启用 GNINA CNN 正交重打分"),
     ("--no-gnina-rescore", "Tier 3 关闭 GNINA CNN 重打分"),
+    ("--gpu-id", "指定 GPU 编号写入 CUDA_VISIBLE_DEVICES (如 0 或 0,1)"),
+    ("--flex-residues", '柔性侧链残基列表 ("A:181,A:247", 最多 10 个)'),
     ("--non-interactive", "非交互/无头模式 (参数不全直接报错退出)"),
     ("--demo", "在内置 1HSG 蛋白酶上运行端到端演示"),
     ("-d", "在内置 1HSG 蛋白酶上运行端到端演示 (简写)"),
@@ -137,6 +139,8 @@ SCREEN_CLI_VALUE_OPTIONS: frozenset[str] = frozenset(
         "--cpu",
         "-c",
         "--cpu-per-job",
+        "--gpu-id",
+        "--flex-residues",
     }
 )
 

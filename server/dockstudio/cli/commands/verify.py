@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import shutil
 import statistics
 import tempfile
@@ -1030,6 +1031,156 @@ def _verify_t5(
     )
 
 
+_SCIENTIFIC_ID_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?[eE][+-]\d+$")
+_XLSX_SCORE_HEADERS = frozenset(
+    {
+        "affinity",
+        "affinity_kcal_mol",
+        "affinity_mean_kcal_mol",
+        "affinity_mean",
+        "top_affinity_kcal_mol",
+        "score",
+        "energy",
+        "binding_energy",
+        "affinity (kcal/mol)",
+        "vina_score",
+        "ecr_score",
+        "sile",
+    }
+)
+_ID_HEADERS = frozenset({"id", "ligand_id", "compound_id", "cas"})
+
+
+def _verify_t6(
+    pkg: DeliveryPackage,
+    energy_rows: list[dict[str, Any]],
+    options: dict[str, Any] | None = None,
+) -> TestResult:
+    """T6: Delivery format & pose-table self-consistency checks (P3-17).
+
+    Catches vendor delivery defects:
+    1) Excel scientific-notation mangled IDs (e.g. ``4.01E+37``) in CSV/XLSX;
+    2) Text-stored numeric scores in ``.xlsx``;
+    3) Missing pose files vs delivered table count / explicit ``Pose_Path``;
+    4) Ligand ``.pdbqt`` poses mixing ``ATOM`` and ``HETATM`` records.
+    """
+    if not pkg.energy_path or not energy_rows:
+        return TestResult(
+            test_id="T6",
+            name="交付格式与姿态一致",
+            passed=True,
+            status="SKIP",
+            threshold="无格式篡改或姿态缺口",
+            observed="缺少能量表，跳过",
+            message="未提供有效的能量打分表",
+        )
+
+    defects: list[str] = []
+
+    # 1. Raw ID scientific-notation check & .xlsx text-score check
+    suffix = pkg.energy_path.suffix.lower()
+    if suffix == ".csv":
+        with pkg.energy_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            reader = csv.DictReader(fh)
+            for row_idx, raw_row in enumerate(reader, 2):
+                for col, val in raw_row.items():
+                    if not col or val is None:
+                        continue
+                    col_l = col.strip().lower()
+                    sval = val.strip().lstrip("'")
+                    if col_l in _ID_HEADERS and _SCIENTIFIC_ID_RE.match(sval):
+                        defects.append(f"CSV 第{row_idx}行 {col} 被科学计数法破坏: {sval!r}")
+                        break
+                if len(defects) >= 5:
+                    break
+    elif suffix == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.load_workbook(pkg.energy_path, data_only=True)
+        ws = wb.active
+        headers = [
+            str(cell.value).strip().lower() if cell.value is not None else "" for cell in ws[1]
+        ]
+        for row_idx, row in enumerate(ws.iter_rows(min_row=2), 2):
+            if not any(c.value is not None for c in row):
+                continue
+            for i, cell in enumerate(row):
+                if i >= len(headers):
+                    break
+                h = headers[i]
+                val = cell.value
+                if h in _ID_HEADERS and val is not None:
+                    sval = str(val).strip().lstrip("'")
+                    if _SCIENTIFIC_ID_RE.match(sval):
+                        defects.append(f"XLSX 第{row_idx}行 {h} 为科学计数法: {sval!r}")
+                if h in _XLSX_SCORE_HEADERS and isinstance(val, str):
+                    txt = val.strip()
+                    if txt and txt.upper() not in ("NA", "N/A", "NONE", "-"):
+                        try:
+                            float(txt)
+                            defects.append(f"XLSX 第{row_idx}行数值列 {h} 为文本格式: {txt!r}")
+                        except ValueError:
+                            pass
+            if len(defects) >= 5:
+                break
+
+    # 2. Explicit Pose_Path / Best_Pose_Path integrity + Top-N pose count vs table rows
+    for row in energy_rows:
+        raw = row.get("raw") or {}
+        p_str = str(raw.get("best_pose_path") or raw.get("pose_path") or "").strip()
+        if p_str:
+            p_path = Path(p_str)
+            if not p_path.is_absolute():
+                p_path = pkg.root / p_path
+            if not p_path.is_file():
+                defects.append(f"{row.get('id') or '?'} 的 Pose_Path 缺失: {p_str}")
+                if len(defects) >= 5:
+                    break
+
+    if pkg.poses_dir and pkg.poses_dir.is_dir():
+        pose_files = sorted(
+            f
+            for f in pkg.poses_dir.iterdir()
+            if f.is_file()
+            and not f.name.startswith(".")
+            and f.suffix.lower() in (".sdf", ".mol", ".pdbqt", ".pdb")
+        )
+        n_rows = len(energy_rows)
+        n_poses = len(pose_files)
+        if n_poses == 0:
+            defects.append("poses/ 目录为空，无任何交付构象")
+        elif (n_rows <= 100 and n_poses < n_rows) or n_poses < min(n_rows, 10):
+            defects.append(f"交付构象数 ({n_poses}) 少于打分表行数 ({n_rows})")
+
+        # 3. PDBQT ATOM + HETATM mixing check inside delivered ligand poses
+        for pf in pose_files:
+            if pf.suffix.lower() != ".pdbqt":
+                continue
+            has_atom = False
+            has_hetatm = False
+            for line in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("ATOM  "):
+                    has_atom = True
+                elif line.startswith("HETATM"):
+                    has_hetatm = True
+                if has_atom and has_hetatm:
+                    defects.append(f"{pf.name} 混用 ATOM 与 HETATM 记录")
+                    break
+            if len(defects) >= 5:
+                break
+
+    passed = len(defects) == 0
+    return TestResult(
+        test_id="T6",
+        name="交付格式与姿态一致",
+        passed=passed,
+        status="PASS" if passed else "FAIL",
+        threshold="无 ID 损坏 / 文本分数 / 构象缺口 / ATOM 混用",
+        observed="0 项异常" if passed else f"发现 {len(defects)} 项异常 ({defects[0]})",
+        message="交付表格式与姿态文件完全自洽" if passed else "; ".join(defects[:3]),
+    )
+
+
 # ---------------------------------------------------------------------------
 # UI Presentation & Orchestrator
 # ---------------------------------------------------------------------------
@@ -1063,7 +1214,7 @@ def render_verify_report(results: list[TestResult], pkg_root: Path) -> None:
 
     console.print()
     subtitle = f"交付包路径: {pkg_root.name}"
-    console.print(make_pane("外包交付物合规与数值验收报告 (T1~T5)", table, subtitle=subtitle))
+    console.print(make_pane("外包交付物合规与数值验收报告 (T1~T6)", table, subtitle=subtitle))
 
     # Print summary card
     if all_passed:
@@ -1110,8 +1261,9 @@ def run_verify(path: str | Path, options: dict[str, Any] | None = None) -> int:
         r3 = _verify_t3(pkg, energy_rows, options)
         r4 = _verify_t4(pkg, conf, options)
         r5 = _verify_t5(pkg, energy_rows, options)
+        r6 = _verify_t6(pkg, energy_rows, options)
 
-        results = [r1, r2, r3, r4, r5]
+        results = [r1, r2, r3, r4, r5, r6]
         render_verify_report(results, pkg.root)
 
         has_failure = any(not r.passed and r.status == "FAIL" for r in results)
