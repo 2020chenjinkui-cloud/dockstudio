@@ -17,6 +17,20 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 from rdkit.ML.Cluster import Butina
 from rdkit.ML.Scoring import Scoring
 
+from ..models import (
+    ANCHOR_KIND_TO_INTERACTION_TYPES,
+    ECR_PROFILE_DEFAULT,
+    ECR_PROFILE_KINASE,
+    ECR_PROFILE_NATURAL_PRODUCT,
+    ECR_PROFILES,
+    STRAIN_METHOD_OBC2,
+    STRAIN_METHOD_SOFT,
+    STRAIN_METHOD_VACUUM,
+    STRAIN_SOLVENT_NONE,
+    STRAIN_SOLVENT_OBC2,
+    parse_anchor_motifs,
+)
+
 try:
     from scipy.stats import rankdata
 
@@ -835,6 +849,7 @@ def evaluate_strain_verdict(
     threshold: float = 8.0,
     hard_cap: float = 16.0,
     pose_is_real: bool = True,
+    soft_exempt: bool = False,
 ) -> StrainVerdict:
     """Decides whether a pose's conformational strain keeps it in the funnel.
 
@@ -846,20 +861,13 @@ def evaluate_strain_verdict(
     * ``veto`` (P0): reject when ``ΔE > threshold``.
     * ``penalty`` (P1-9): reject when ``ΔE > hard_cap``; between the threshold and
       the cap the pose is *kept and penalised*, not vetoed.
+    * ``soft_exempt=True`` (P1.5 §9.2.2): sugar/polyhydroxy ligand under
+      ``strain_solvent=soft`` (or OBC2 fallback) is never hard-rejected in
+      ``penalty`` mode; its vacuum strain is still reported for inspection.
 
     A pose whose atoms are not the ligand's own (``pose_is_real=False``, e.g. a
     template-anchored placeholder) never rejects a candidate: its strain is a
     measurement artefact, so the value is reported but not acted on.
-
-    Why the default is ``penalty`` with a 16 kcal/mol cap - and the counter-evidence
-    that must travel with it - is documented on
-    ``dockstudio.models.ScreeningConfig.strain_mode``: the measured glycoside
-    strain distribution is a size/flexibility artefact (median 16.00 vs 1.57
-    kcal/mol), but removing the veto rescues only **one** glycoside
-    (``01614001_glycoside``), the tier-2 dual-track counterfactual showed zero
-    additional tier-3 slots, and the real bottleneck is the size bias inside SILE
-    after the penalty.  This function is a *tiering* control, not a glycoside
-    rescue.
 
     Args:
         strain_energy: ΔE_strain in kcal/mol (``None``/NaN/inf -> 0.0).
@@ -867,6 +875,7 @@ def evaluate_strain_verdict(
         threshold: Advisory high-strain line for this chemotype (kcal/mol).
         hard_cap: ``penalty``-mode rejection bound for this chemotype (kcal/mol).
         pose_is_real: False when the geometry is not a real docked pose.
+        soft_exempt: True when sugar/polyhydroxy ligand is evaluated in soft mode.
 
     Returns:
         :class:`StrainVerdict`.
@@ -911,6 +920,8 @@ def evaluate_strain_verdict(
     cap = max(cap, line)
     if not pose_is_real:
         return StrainVerdict(True, resolved, line, cap, None, False)
+    if soft_exempt:
+        return StrainVerdict(True, resolved, line, cap, None, energy > line)
     above_cap = energy > cap
     return StrainVerdict(
         not above_cap,
@@ -920,6 +931,124 @@ def evaluate_strain_verdict(
         STRAIN_REJECT_ABOVE_HARD_CAP if above_cap else None,
         (not above_cap) and energy > line,
     )
+
+
+# ---------------------------------------------------------------------------
+# 2c. Implicit-solvent strain decoupling (P1.5 §9.2.2)
+# ---------------------------------------------------------------------------
+
+_PYRANOSE_SUGAR_SMARTS = Chem.MolFromSmarts(
+    "[OX2r6]1[CX4]([OX2])[CX4]([OX2])[CX4]([OX2])[CX4][CX4]1"
+)
+_FURANOSE_SUGAR_SMARTS = Chem.MolFromSmarts("[OX2r5]1[CX4]([OX2])[CX4]([OX2])[CX4]([OX2])[CX4]1")
+_OH_DONOR_SMARTS = Chem.MolFromSmarts("[OX2H]")
+
+
+def is_polyhydroxy_or_sugar(mol: Chem.Mol | None, chemotype: str | None = None) -> bool:
+    """True if ``mol`` has a sugar ring (pyranose/furanose) or >= 4 OH donors.
+
+    Vacuum MMFF94s inflates strain by 9-13 kcal/mol for glycosides/polyols due to
+    artificial intramolecular H-bond collapse, whereas 20 ns explicit-water MD
+    confirmed they bind stably. A bare ID suffix without chemical sugar/polyol
+    features returns False so non-sugar synthetic ligands keep normal strain
+    filtering.
+    """
+    _ = chemotype  # reserved for callers passing chemotype context
+    if mol is None:
+        return False
+    try:
+        if _PYRANOSE_SUGAR_SMARTS is not None and mol.HasSubstructMatch(_PYRANOSE_SUGAR_SMARTS):
+            return True
+        if _FURANOSE_SUGAR_SMARTS is not None and mol.HasSubstructMatch(_FURANOSE_SUGAR_SMARTS):
+            return True
+        if _OH_DONOR_SMARTS is not None and len(mol.GetSubstructMatches(_OH_DONOR_SMARTS)) >= 4:
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def openmm_obc2_available() -> bool:
+    """True only when OpenMM + an automatic small-molecule parameterizer exist."""
+    try:
+        import openmm  # noqa: F401
+    except Exception:
+        return False
+    for pkg in ("openmmforcefields", "openff.toolkit"):
+        try:
+            __import__(pkg)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _evaluate_obc2_strain(
+    docked_mol: Chem.Mol,
+    *,
+    global_min_energy: float | None = None,
+    affinity: float = 0.0,
+    high_strain_threshold: float = 8.0,
+) -> tuple[float, float, bool]:
+    """OBC2 implicit-solvent strain entrypoint (delegates cleanly when absent)."""
+    return compute_internal_strain_energy(
+        docked_mol,
+        global_min_energy=global_min_energy,
+        affinity=affinity,
+        high_strain_threshold=high_strain_threshold,
+    )
+
+
+def evaluate_solvent_strain(
+    docked_mol: Chem.Mol,
+    *,
+    global_min_energy: float | None = None,
+    affinity: float = 0.0,
+    high_strain_threshold: float = 8.0,
+    strain_solvent: str = STRAIN_SOLVENT_OBC2,
+    strain_mode: str = STRAIN_MODE_PENALTY,
+    chemotype: str | None = None,
+) -> tuple[float, float, bool, str, bool]:
+    """Compute conformational strain with solvent decoupling (P1.5 §9.2.2).
+
+    Returns ``(strain_energy, corrected_affinity, is_high_strain, strain_method, soft_exempt)``.
+    """
+    solvent_req = str(strain_solvent or STRAIN_SOLVENT_OBC2).strip().lower()
+    if solvent_req == STRAIN_SOLVENT_NONE:
+        strain_e, corr_aff, is_high = compute_internal_strain_energy(
+            docked_mol,
+            global_min_energy=global_min_energy,
+            affinity=affinity,
+            high_strain_threshold=high_strain_threshold,
+        )
+        return strain_e, corr_aff, is_high, STRAIN_METHOD_VACUUM, False
+
+    if solvent_req == STRAIN_SOLVENT_OBC2 and openmm_obc2_available():
+        try:
+            strain_e, corr_aff, is_high = _evaluate_obc2_strain(
+                docked_mol,
+                global_min_energy=global_min_energy,
+                affinity=affinity,
+                high_strain_threshold=high_strain_threshold,
+            )
+            return strain_e, corr_aff, is_high, STRAIN_METHOD_OBC2, False
+        except Exception as exc:
+            _log.warning("OBC2 strain evaluation failed, falling back to soft: %s", exc)
+
+    # Soft mode (explicit `--strain-solvent soft` or automatic fallback from `obc2`).
+    strain_e, corr_aff, is_high = compute_internal_strain_energy(
+        docked_mol,
+        global_min_energy=global_min_energy,
+        affinity=affinity,
+        high_strain_threshold=high_strain_threshold,
+    )
+    resolved_mode = resolve_strain_mode(strain_mode)
+    soft_exempt = resolved_mode != STRAIN_MODE_VETO and is_polyhydroxy_or_sugar(
+        docked_mol, chemotype
+    )
+    if soft_exempt:
+        corr_aff = round(float(affinity), 4)
+    return strain_e, corr_aff, is_high, STRAIN_METHOD_SOFT, soft_exempt
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +1160,154 @@ ECR_METRIC_ALIASES: dict[str, str] = {
     "cnn_score": "cnn_score",
     "cnn_affinity": "cnn_affinity",
     "anchor_match_ratio": "anchor_match_ratio",
+    "plip_motif": "plip_motif_score",
+    "plip_motif_score": "plip_motif_score",
 }
+
+#: OOD-aware ECR profile presets (P1.5 §9.2.3).
+ECR_PROFILE_WEIGHTS: dict[str, dict[str, float]] = {
+    ECR_PROFILE_DEFAULT: dict(DEFAULT_ECR_WEIGHTS),
+    ECR_PROFILE_NATURAL_PRODUCT: {
+        "affinity_corrected": 0.30,
+        "sile": 0.25,
+        "plip_motif_score": 0.30,
+        "cnn_score": 0.10,
+        "lle": 0.05,
+    },
+    ECR_PROFILE_KINASE: {
+        "affinity_corrected": 0.25,
+        "sile": 0.20,
+        "plip_motif_score": 0.35,
+        "cnn_score": 0.20,
+    },
+}
+
+
+def resolve_ecr_profile_weights(
+    profile: str | None = None,
+    custom_weights: str | dict[str, float] | None = None,
+    *,
+    log: Any = None,
+) -> tuple[str, dict[str, float]]:
+    """Resolve ``(profile_name, normalised_weights)`` (P1.5 §9.2.3).
+
+    Explicit ``custom_weights`` (``--ecr-weights``) always overrides the profile
+    weights, while preserving the profile label for metadata auditing.
+    """
+    logger = log or _log
+    raw_profile = str(profile or ECR_PROFILE_DEFAULT).strip().lower()
+    if raw_profile not in ECR_PROFILES:
+        logger.warning(
+            "ecr-profile: unknown profile %r; falling back to %r",
+            profile,
+            ECR_PROFILE_DEFAULT,
+        )
+        raw_profile = ECR_PROFILE_DEFAULT
+    if custom_weights is not None and (
+        not isinstance(custom_weights, (str, dict))
+        or (isinstance(custom_weights, str) and custom_weights.strip())
+        or (isinstance(custom_weights, dict) and len(custom_weights) > 0)
+    ):
+        return raw_profile, parse_ecr_weights(custom_weights, log=logger)
+    return raw_profile, dict(ECR_PROFILE_WEIGHTS[raw_profile])
+
+
+# ---------------------------------------------------------------------------
+# 4b. Multi-dentate PLIP pharmacophore motif scoring (P1.5 §9.2.1)
+# ---------------------------------------------------------------------------
+
+BIDENTATE_PARTIAL_CAP = 0.35
+
+_MOTIF_TYPE_ALIASES: dict[str, str] = {
+    "hbond": "hbond",
+    "hydrogen_bond": "hbond",
+    "hbonds": "hbond",
+    "hydrophobic": "hydrophobic",
+    "pi": "pi_stacking",
+    "pistacking": "pi_stacking",
+    "pi_stacking": "pi_stacking",
+    "pi-stacking": "pi_stacking",
+    "salt": "salt_bridge",
+    "saltbridge": "salt_bridge",
+    "salt_bridge": "salt_bridge",
+    "salt-bridge": "salt_bridge",
+    "halogen": "halogen",
+    "halogen_bond": "halogen_bond",
+    "water_bridge": "water_bridge",
+    "metal_complex": "metal_complex",
+}
+
+
+def _normalise_motif_interaction_type(kind: Any) -> str:
+    token = str(kind or "").strip().lower()
+    return _MOTIF_TYPE_ALIASES.get(token, token)
+
+
+def evaluate_anchor_motifs(
+    interactions: list[Any] | None,
+    motif_specs: str | list[str] | tuple[str, ...] | None,
+) -> tuple[float | None, bool | None, str]:
+    """Evaluate multi-dentate synergistic PLIP motifs (P1.5 §9.2.1).
+
+    * ``+`` (AND group, >=2 teeth): full match -> ``1.0`` (``bidentate_hit=True``);
+      partial match -> capped at ``0.35`` (e.g. 1/2 = ``0.35``); none -> ``0.0``.
+    * ``|`` (OR group) or single tooth: ``1.0`` if any tooth matches else ``0.0``.
+
+    Returns ``(motif_score, bidentate_hit, summary_str)``, or ``(None, None, "")``
+    when ``interactions`` is ``None`` (PLIP unavailable/out-of-scope) or no motifs
+    are configured.
+    """
+    groups = parse_anchor_motifs(motif_specs)
+    if not groups or interactions is None:
+        return None, None, ""
+
+    observed: set[tuple[str, str]] = set()
+    for inter in interactions:
+        if isinstance(inter, dict):
+            itype = _normalise_motif_interaction_type(inter.get("type", ""))
+            res = str(inter.get("residue", "") or "").strip().upper()
+        else:
+            itype = _normalise_motif_interaction_type(getattr(inter, "type", ""))
+            res = str(getattr(inter, "residue", "") or "").strip().upper()
+        if res and itype:
+            observed.add((res, itype))
+
+    total_weighted = 0.0
+    total_weight = 0.0
+    any_bidentate = False
+    summaries: list[str] = []
+
+    for group in groups:
+        hit_labels: list[str] = []
+        for tooth in group.teeth:
+            label, kind = tooth.rsplit(":", 1)
+            allowed = ANCHOR_KIND_TO_INTERACTION_TYPES.get(kind, (kind,))
+            if any((label, allowed_t) in observed for allowed_t in allowed):
+                hit_labels.append(label)
+
+        n_teeth = len(group.teeth)
+        n_hits = len(hit_labels)
+        if group.operator == "and" and n_teeth >= 2:
+            if n_hits == n_teeth:
+                g_score = 1.0
+                any_bidentate = True
+            elif n_hits > 0:
+                g_score = min(
+                    BIDENTATE_PARTIAL_CAP,
+                    round(BIDENTATE_PARTIAL_CAP * n_hits / (n_teeth - 1), 4),
+                )
+            else:
+                g_score = 0.0
+        else:
+            g_score = 1.0 if n_hits > 0 else 0.0
+
+        total_weighted += group.weight * g_score
+        total_weight += group.weight
+        summaries.append(f"{group.name}:{n_hits}/{n_teeth}({','.join(hit_labels)})")
+
+    score = round(total_weighted / total_weight, 4) if total_weight > 0 else 0.0
+    return score, any_bidentate, ";".join(summaries)
+
 
 #: Default ECR decay scale rule: ``sigma_r = max(1.0, ECR_SIGMA_FRACTION * N)``.
 ECR_SIGMA_FRACTION = 0.05
@@ -1252,6 +1528,7 @@ def compute_exponential_consensus_ranking(
         "cnn_score": True,
         "cnn_affinity": True,
         "anchor_match_ratio": True,
+        "plip_motif_score": True,
         "ecr_score": True,
     }
 

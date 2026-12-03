@@ -60,16 +60,17 @@ from ..analysis.interactions import (
     analyze_pose_interactions_only,
     plip_available,
 )
-from ..analysis.posecheck import check_pose
+from ..analysis.posecheck import check_pose, geometry_defect_gate_status
 from ..analysis.scoring_rigor import (
     STRAIN_MODE_VETO,
     assign_clusters_to_candidates,
     compute_exponential_consensus_ranking,
-    compute_internal_strain_energy,
     compute_ligand_efficiencies,
     compute_multiseed_convergence,
+    evaluate_anchor_motifs,
+    evaluate_solvent_strain,
     evaluate_strain_verdict,
-    parse_ecr_weights,
+    resolve_ecr_profile_weights,
     resolve_ecr_sigma,
 )
 from ..engines import DockEngine, get_engine
@@ -84,6 +85,10 @@ from ..engines.vina import VinaEngine
 from ..logging import get_logger
 from ..models import (
     ANCHOR_KIND_TO_INTERACTION_TYPES,
+    TCM_TRACK_AGLYCONE,
+    TCM_TRACK_DUAL,
+    TCM_TRACK_GLYCOSIDE,
+    TCM_TRACK_NON_GLYCOSIDE,
     Box,
     DockParams,
     DockResult,
@@ -1535,6 +1540,15 @@ SCREENING_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
     "PLIP_Anchor_HBonds",
     "PLIP_Hydrophobic",
     "PLIP_Pi_SaltBridge",
+    # --- P1.5 MD-feedback columns (§9.2) ---
+    "Strain_Method",
+    "Geometry_Defect_Gate",
+    "PLIP_Motif_Score",
+    "PLIP_Bidentate_Hit",
+    "PLIP_Matched_Motifs",
+    "TCM_Track",
+    "Track_Rank",
+    "Is_Track_Rep",
 )
 
 #: Operational (non-structural) alert prefixes: these describe *analysis
@@ -1546,6 +1560,8 @@ _NON_STRUCTURAL_ALERT_PREFIXES: tuple[str, ...] = (
     "plip_",
     "anchor_mode_degraded",
     "high_strain_unconverged_fallback",
+    "strain_energy_soft",
+    "strain_penalized",
 )
 
 
@@ -1750,6 +1766,144 @@ def assign_dual_track_ranks(
     return candidates
 
 
+def classify_tcm_track(
+    lig: PreparedLigand | None,
+    ligand_id: str = "",
+    derivative_type: str = "original",
+) -> str:
+    """Bucket one molecule into ``glycoside | aglycone | non_glycoside`` (P1.5 §9.2.5)."""
+    lid = str(ligand_id or "")
+    deriv = str(
+        getattr(lig, "derivative_type", derivative_type) if lig is not None else derivative_type
+    )
+    if deriv == "aglycone" or lid.endswith("_aglycone"):
+        return TCM_TRACK_AGLYCONE
+    if classify_chemotype(lig, lid) == CHEMOTYPE_GLYCOSIDE:
+        return TCM_TRACK_GLYCOSIDE
+    return TCM_TRACK_NON_GLYCOSIDE
+
+
+def assign_tcm_track_ranks(
+    candidates: list[ScreeningCandidateRow],
+    ligand_dict: dict[str, PreparedLigand] | None = None,
+    track_rep_ids: set[str] | None = None,
+) -> list[ScreeningCandidateRow]:
+    """Populate ``tcm_track``, ``track_rank`` and ``is_track_rep`` (P1.5 §9.2.5)."""
+    if not candidates:
+        return candidates
+    ligs = ligand_dict or {}
+    reps = set(track_rep_ids or ())
+    buckets: dict[str, list[ScreeningCandidateRow]] = {}
+    for cand in candidates:
+        lig = ligs.get(cand.ligand_id)
+        track = classify_tcm_track(lig, cand.ligand_id, cand.derivative_type)
+        cand.tcm_track = track
+        buckets.setdefault(track, []).append(cand)
+
+    for track_rows in buckets.values():
+        ordered = sorted(
+            track_rows,
+            key=lambda c: (-float(c.ecr_score or 0.0), float(c.affinity_mean or 0.0), c.ligand_id),
+        )
+        for pos, cand in enumerate(ordered, start=1):
+            cand.track_rank = pos
+            cand.is_track_rep = bool(cand.ligand_id in reps or pos == 1)
+    return candidates
+
+
+def select_with_tcm_track_quota(
+    rows: list[dict[str, Any]],
+    k: int,
+    *,
+    tcm_track: str = TCM_TRACK_DUAL,
+    quota: float = 0.5,
+    affinity_key: str = "affinity_mean",
+    sile_key: str = "sile",
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Select top-``k`` rows with TCM glycoside/aglycone track quota (P1.5 §9.2.5).
+
+    Returns ``(selected_rows, quota_representative_ids)``.
+    """
+    if not rows or k <= 0:
+        return [], set()
+
+    def _aff(row: dict[str, Any]) -> float:
+        val = row.get(affinity_key)
+        if val is None:
+            val = row.get("affinity_mean", row.get("affinity", 0.0))
+        return float(val if val is not None else 0.0)
+
+    def _sile(row: dict[str, Any]) -> float:
+        return float(row.get(sile_key, 0.0) or 0.0)
+
+    def _track_of(row: dict[str, Any]) -> str:
+        lig = row.get("ligand")
+        lid = str(getattr(lig, "id", "") or row.get("ligand_id", ""))
+        return classify_tcm_track(lig, lid)
+
+    mode = str(tcm_track or TCM_TRACK_DUAL).strip().lower()
+    if mode == TCM_TRACK_GLYCOSIDE:
+        gly = [r for r in rows if _track_of(r) == TCM_TRACK_GLYCOSIDE]
+        gly.sort(key=lambda r: (_aff(r), -_sile(r), r["ligand"].id))
+        selected = gly[:k]
+        return selected, {r["ligand"].id for r in selected[:1]}
+    if mode == TCM_TRACK_AGLYCONE:
+        agly = [r for r in rows if _track_of(r) == TCM_TRACK_AGLYCONE]
+        agly.sort(key=lambda r: (-_sile(r), _aff(r), r["ligand"].id))
+        selected = agly[:k]
+        return selected, {r["ligand"].id for r in selected[:1]}
+
+    gly_bucket = sorted(
+        (r for r in rows if _track_of(r) == TCM_TRACK_GLYCOSIDE),
+        key=lambda r: (_aff(r), -_sile(r), r["ligand"].id),
+    )
+    other_bucket = sorted(
+        (r for r in rows if _track_of(r) != TCM_TRACK_GLYCOSIDE),
+        key=lambda r: (-_sile(r), _aff(r), r["ligand"].id),
+    )
+    q = max(0.0, min(1.0, float(quota)))
+    if len(rows) <= k or q <= 0.0:
+        ordered = sorted(rows, key=lambda r: (-_sile(r), _aff(r), r["ligand"].id))[:k]
+        reps: set[str] = set()
+        if gly_bucket:
+            reps.add(gly_bucket[0]["ligand"].id)
+        if other_bucket:
+            reps.add(other_bucket[0]["ligand"].id)
+        return ordered, reps
+
+    if q <= 0.5:
+        reserve_gly = min(
+            len(gly_bucket), max(1 if gly_bucket and k >= 2 else 0, math.floor(k * q))
+        )
+        reserve_other = min(
+            len(other_bucket), max(1 if other_bucket and k >= 2 else 0, math.floor(k * q))
+        )
+    else:
+        reserve_gly = min(len(gly_bucket), math.floor(k * q))
+        reserve_other = min(len(other_bucket), max(0, k - reserve_gly))
+
+    picked: list[dict[str, Any]] = []
+    picked_ids: set[str] = set()
+    for r in gly_bucket[:reserve_gly] + other_bucket[:reserve_other]:
+        lid = r["ligand"].id
+        if lid not in picked_ids:
+            picked.append(r)
+            picked_ids.add(lid)
+    quota_reps = set(picked_ids)
+
+    if len(picked) < k:
+        remainder = sorted(
+            (r for r in rows if r["ligand"].id not in picked_ids),
+            key=lambda r: (-_sile(r), _aff(r), r["ligand"].id),
+        )
+        for r in remainder:
+            if len(picked) >= k:
+                break
+            picked.append(r)
+            picked_ids.add(r["ligand"].id)
+    return picked[:k], quota_reps
+
+
 def export_screening_results_csv(candidates: list[ScreeningCandidateRow], csv_path: Path) -> Path:
     """Exports the final candidate table (P1-8 export layer).
 
@@ -1786,6 +1940,7 @@ def export_screening_results_csv(candidates: list[ScreeningCandidateRow], csv_pa
     # Recompute defensively: the exporter is a public function and is also called
     # directly (tests, ad-hoc replays) with rows that never went through finalize.
     assign_dual_track_ranks(candidates)
+    assign_tcm_track_ranks(candidates)
 
     with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f, quoting=csv.QUOTE_ALL)
@@ -1844,6 +1999,19 @@ def export_screening_results_csv(candidates: list[ScreeningCandidateRow], csv_pa
                     "" if c.plip_anchor_hbonds is None else int(c.plip_anchor_hbonds),
                     "" if c.plip_hydrophobic is None else int(c.plip_hydrophobic),
                     "" if c.plip_pi_salt_bridge is None else int(c.plip_pi_salt_bridge),
+                    # --- P1.5 MD-feedback columns ---
+                    _csv_safe(getattr(c, "strain_method", "") or ""),
+                    _csv_safe(getattr(c, "geometry_defect_gate", "PASS") or "PASS"),
+                    _fmt_num(getattr(c, "plip_motif_score", None), 4),
+                    (
+                        ""
+                        if getattr(c, "plip_bidentate_hit", None) is None
+                        else (1 if c.plip_bidentate_hit else 0)
+                    ),
+                    _csv_safe(getattr(c, "plip_matched_motifs", "") or ""),
+                    _csv_safe(getattr(c, "tcm_track", TCM_TRACK_NON_GLYCOSIDE)),
+                    int(getattr(c, "track_rank", 0) or 0),
+                    1 if getattr(c, "is_track_rep", False) else 0,
                 ]
             )
     return csv_path
@@ -2660,6 +2828,7 @@ class ScreeningRunner:
         # chemotype retention table and is mirrored into ``eliminated.jsonl``.
         self._eliminated_by: dict[str, str] = {}
         self._library_manifest_meta: dict[str, Any] = {}
+        self._track_rep_ids: set[str] = set()
 
         # Resolve engine
         if engine is None or isinstance(engine, str):
@@ -4258,12 +4427,57 @@ class ScreeningRunner:
         # reproduces the pre-P1 SILE-only cut-off exactly.
         keep_ratio = self.config.tier1_keep_ratio
         affinity_ratio = float(getattr(self.config, "tier1_affinity_ratio", 0.0) or 0.0)
-        passed, cut_detail, promo_stats = select_tier1_promotions(
-            valid,
-            keep_ratio=keep_ratio,
-            affinity_ratio=affinity_ratio,
-            max_candidates=self.config.tier1_max_candidates,
-        )
+        tcm_mode = bool(getattr(self.config, "tcm_mode", False))
+        tcm_track = str(getattr(self.config, "tcm_track", TCM_TRACK_DUAL) or TCM_TRACK_DUAL)
+        tcm_quota = float(getattr(self.config, "tcm_track_quota", 0.0) or 0.0)
+        use_tcm_quota = tcm_mode and (tcm_track != TCM_TRACK_DUAL or tcm_quota > 0.0)
+        if use_tcm_quota:
+            passed_union, _, _ = select_tier1_promotions(
+                valid,
+                keep_ratio=keep_ratio,
+                affinity_ratio=affinity_ratio,
+                max_candidates=self.config.tier1_max_candidates,
+            )
+            k_budget = min(
+                self.config.tier1_max_candidates,
+                max(
+                    len(passed_union),
+                    max(1, min(len(valid), math.ceil(len(valid) * keep_ratio))),
+                ),
+            )
+            passed, _ = select_with_tcm_track_quota(
+                valid,
+                k_budget,
+                tcm_track=tcm_track,
+                quota=tcm_quota,
+                affinity_key="affinity",
+            )
+            passed_ids = {r["ligand"].id for r in passed}
+            cut_detail = {
+                r["ligand"].id: {
+                    "sile": round(float(r.get("sile") or 0.0), 6),
+                    "affinity": round(float(r.get("affinity") or 0.0), 6),
+                    "tcm_track": tcm_track,
+                    "tcm_track_quota": tcm_quota,
+                    "n_valid": len(valid),
+                }
+                for r in valid
+                if r["ligand"].id not in passed_ids
+            }
+            promo_stats = {
+                "n_valid": len(valid),
+                "kept_sile": len(passed),
+                "kept_affinity": 0,
+                "n_union": len(passed),
+                "capped": len(valid) > k_budget,
+            }
+        else:
+            passed, cut_detail, promo_stats = select_tier1_promotions(
+                valid,
+                keep_ratio=keep_ratio,
+                affinity_ratio=affinity_ratio,
+                max_candidates=self.config.tier1_max_candidates,
+            )
         k = len(passed)
         if keep_ratio >= 1.0 and len(valid) > self.config.tier1_max_candidates:
             log.warning(
@@ -4691,6 +4905,18 @@ class ScreeningRunner:
                 self.config.tier2_max_candidates,
             )
         passed = converged[:k]
+        tcm_mode = bool(getattr(self.config, "tcm_mode", False))
+        tcm_track = str(getattr(self.config, "tcm_track", TCM_TRACK_DUAL) or TCM_TRACK_DUAL)
+        tcm_quota = float(getattr(self.config, "tcm_track_quota", 0.0) or 0.0)
+        if tcm_mode and (tcm_track != TCM_TRACK_DUAL or tcm_quota > 0.0):
+            passed, track_reps = select_with_tcm_track_quota(
+                converged,
+                k,
+                tcm_track=tcm_track,
+                quota=tcm_quota,
+                affinity_key="affinity_mean",
+            )
+            self._track_rep_ids = track_reps
         # P0a-3: the ratio/max-cap survivors cut here are ``tier2_ratio`` losses.
         passed_ids = {r["ligand"].id for r in passed}
         for rank, row in enumerate(converged, start=1):
@@ -4836,11 +5062,17 @@ class ScreeningRunner:
                 lig.qc_profile.min_energy_kcal if lig.qc_profile else None
             )
             try:
-                strain_e, corr_aff, is_high_strain = compute_internal_strain_energy(
-                    top_mol,
-                    global_min_energy=min_e,
-                    affinity=mean_aff,
-                    high_strain_threshold=strain_threshold,
+                strain_solvent = str(getattr(self.config, "strain_solvent", "obc2") or "obc2")
+                strain_e, corr_aff, is_high_strain, _strain_method, soft_exempt = (
+                    evaluate_solvent_strain(
+                        top_mol,
+                        global_min_energy=min_e,
+                        affinity=mean_aff,
+                        high_strain_threshold=strain_threshold,
+                        strain_solvent=strain_solvent,
+                        strain_mode=self.config.strain_mode,
+                        chemotype=chemotype,
+                    )
                 )
                 # Only a pose whose atoms really are the ligand atoms may *reject*
                 # a candidate on strain grounds: a chemically incompatible
@@ -4852,6 +5084,7 @@ class ScreeningRunner:
                     threshold=strain_threshold,
                     hard_cap=strain_cap,
                     pose_is_real=pose_real,
+                    soft_exempt=soft_exempt,
                 )
                 # ``is_high_strain`` is kept in the picture so the P0 veto path
                 # stays bit-identical: in ``veto`` mode it is the same predicate,
@@ -5216,16 +5449,22 @@ class ScreeningRunner:
 
             strain_e = 0.0
             corr_aff: float | None = None
+            strain_method = ""
             strain_tiering_alert: str | None = None
             tier3_chemotype = classify_chemotype(lig, lig.id)
             tier3_threshold = self.config.strain_threshold_for(tier3_chemotype)
             if pose_mol is not None:
+                soft_exempt = False
+                strain_solvent = str(getattr(self.config, "strain_solvent", "obc2") or "obc2")
                 try:
-                    strain_e, corr_aff, _ = compute_internal_strain_energy(
+                    strain_e, corr_aff, _, strain_method, soft_exempt = evaluate_solvent_strain(
                         pose_mol,
                         global_min_energy=min_energy,
                         affinity=r["affinity_mean"],
                         high_strain_threshold=tier3_threshold,
+                        strain_solvent=strain_solvent,
+                        strain_mode=self.config.strain_mode,
+                        chemotype=tier3_chemotype,
                     )
                 except Exception as exc:
                     log.warning("Strain energy calculation failed for %s: %s", lig.id, exc)
@@ -5245,8 +5484,15 @@ class ScreeningRunner:
                     threshold=tier3_threshold,
                     hard_cap=self.config.strain_cap_for(tier3_chemotype),
                     pose_is_real=pose_real,
+                    soft_exempt=soft_exempt,
                 )
-                if tier3_verdict.above_threshold:
+                if soft_exempt and strain_e > tier3_threshold:
+                    strain_tiering_alert = (
+                        "STRAIN_ENERGY_SOFT: ΔE_strain="
+                        f"{strain_e:.2f} kcal/mol（{strain_method} 糖苷/多羟基软豁免，"
+                        f"chemotype={tier3_chemotype}）"
+                    )
+                elif tier3_verdict.above_threshold:
                     _tier3_cap = tier3_verdict.hard_cap
                     strain_tiering_alert = (
                         "STRAIN_PENALIZED: ΔE_strain="
@@ -5269,6 +5515,9 @@ class ScreeningRunner:
             # rejected pose would pay for a multi-second PLIP subprocess.  The
             # variables are declared here so the row assembly sees one definition.
             plip_counts: dict[str, int] | None = None
+            plip_motif_score: float | None = None
+            plip_bidentate_hit: bool | None = None
+            plip_matched_motifs = ""
             analysis = None
             analysis_degraded: str | None = None
             anchor_degraded: str | None = None
@@ -5378,10 +5627,16 @@ class ScreeningRunner:
                     detail = "; ".join(getattr(analysis, "warnings", None) or []) or "PLIP 不可用"
                     analysis_degraded = marker(PLIP_UNAVAILABLE, detail[:240])
                 else:
+                    plip_interactions = list(getattr(analysis, "interactions", []) or [])
                     plip_counts = count_plip_interactions(
-                        list(getattr(analysis, "interactions", []) or []),
+                        plip_interactions,
                         self.config.anchor_residues,
                     )
+                    motif_specs = getattr(self.config, "anchor_motifs", None) or []
+                    if motif_specs:
+                        plip_motif_score, plip_bidentate_hit, plip_matched_motifs = (
+                            evaluate_anchor_motifs(plip_interactions, motif_specs)
+                        )
 
             # Effective anchor mode.  A semantic mode (``hbond`` / ``typed``)
             # promises *interaction-typed* evidence; when that evidence is missing
@@ -5465,6 +5720,14 @@ class ScreeningRunner:
                 plip_anchor_hbonds=None if plip_counts is None else plip_counts["anchor_hbonds"],
                 plip_hydrophobic=None if plip_counts is None else plip_counts["hydrophobic"],
                 plip_pi_salt_bridge=None if plip_counts is None else plip_counts["pi_salt_bridge"],
+                strain_method=strain_method,
+                geometry_defect_gate=geometry_defect_gate_status(alerts),
+                plip_motif_score=plip_motif_score,
+                plip_bidentate_hit=plip_bidentate_hit,
+                plip_matched_motifs=plip_matched_motifs,
+                tcm_track=classify_tcm_track(
+                    lig, lig.id, getattr(lig, "derivative_type", "original")
+                ),
                 ecr_score=0.0,
                 ecr_rank=0,
                 cluster_id=0,
@@ -5499,6 +5762,7 @@ class ScreeningRunner:
         # so the verdict must be resolved first.
         resolve_pains_clean(candidates, self.ligand_dict)
         select_cluster_representatives(candidates)
+        assign_tcm_track_ranks(candidates, self.ligand_dict, getattr(self, "_track_rep_ids", None))
 
         log.info("Tier 3 complete: %d candidates ranked and clustered", len(candidates))
         return candidates
@@ -5577,16 +5841,18 @@ class ScreeningRunner:
         return count
 
     def _ecr_weights(self) -> dict[str, float]:
-        """Configured ECR metric weights (P1-10), normalised.
+        """Configured ECR metric weights (P1-10 / P1.5 §9.2.3), normalised.
 
-        Empty/absent -> :data:`DEFAULT_ECR_WEIGHTS` (the P0 set).  Read through
+        Empty/absent -> profile preset (``default`` reproduces P0). Read through
         ``getattr`` so a runner built by focused tests (``object.__new__`` with a
         partial config) still ranks instead of raising.
         """
         raw = getattr(self.config, "ecr_weights", None)
         if isinstance(raw, dict) and not raw:
             raw = None
-        return parse_ecr_weights(raw, log=log)
+        profile = getattr(self.config, "ecr_profile", "default")
+        _, weights = resolve_ecr_profile_weights(profile, raw, log=log)
+        return weights
 
     def _ecr_sigma(self, n_candidates: int) -> float:
         """Configured ECR decay scale (P1-10), defaulting to the P0 0.05·N rule."""
@@ -5691,6 +5957,12 @@ class ScreeningRunner:
             # explainable from the package itself.
             f"anchor_mode = {getattr(self.config, 'anchor_mode', 'contact')}\n"
             f"anchor_typed = {','.join(getattr(self.config, 'anchor_typed', None) or [])}\n"
+            f"anchor_motifs = {';'.join(getattr(self.config, 'anchor_motifs', None) or [])}\n"
+            f"strain_solvent = {getattr(self.config, 'strain_solvent', 'obc2')}\n"
+            f"ecr_profile = {getattr(self.config, 'ecr_profile', 'default')}\n"
+            f"ecr_weights = {json.dumps(self._ecr_weights(), sort_keys=True)}\n"
+            f"tcm_track = {getattr(self.config, 'tcm_track', 'dual')}\n"
+            f"tcm_track_quota = {float(getattr(self.config, 'tcm_track_quota', 0.0) or 0.0):g}\n"
             f"enable_plip_tier3 = {1 if getattr(self.config, 'enable_plip_tier3', False) else 0}\n"
             f"plip_tier3_top_n = {int(getattr(self.config, 'plip_tier3_top_n', 0) or 0)}\n"
         )
@@ -5848,6 +6120,7 @@ class ScreeningRunner:
         # Rank_By_Affinity / Rank_By_ECR / PAINS_Clean values the CSV shows.  The
         # exporter recomputes idempotently for callers that bypass finalize.
         assign_dual_track_ranks(candidates, self.ligand_dict)
+        assign_tcm_track_ranks(candidates, self.ligand_dict, getattr(self, "_track_rep_ids", None))
         export_screening_results_csv(candidates, results_csv)
 
         # 2. Export conf.txt for /verify T1, T2, T4, D5

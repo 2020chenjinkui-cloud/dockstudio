@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Literal
 
+import numpy as np
 from rdkit import Chem
 
 from ..degradation import LEDGER
@@ -19,8 +21,28 @@ _OUT_OF_BOX_MARGIN = 6.0  # Å beyond the box centroid counts as a warning
 _RULE_LABELS = {
     "clash": "存在原子碰撞（非键原子对距离过近）",
     "bond_length": "存在异常键长",
+    "aromatic_planarity": "芳香环非平面性几何畸变",
     "out_of_box": "位姿质心超出对接盒过多",
 }
+
+_GEOMETRY_DEFECT_PREFIXES: tuple[str, ...] = (
+    "posecheck_bond_length",
+    "posecheck_bond_lengths",
+    "posecheck_clash",
+    "posecheck_internal_clash",
+    "posecheck_aromatic_planarity",
+    "posecheck_flatness",
+    "posecheck_unmeasurable",
+)
+
+
+def geometry_defect_gate_status(alerts: list[str] | None) -> Literal["PASS", "FAIL"]:
+    """Hard geometry defect gate verdict (P1.5 §9.2.2): PASS or FAIL."""
+    for alert in alerts or ():
+        lower = str(alert or "").strip().lower()
+        if any(lower.startswith(prefix) for prefix in _GEOMETRY_DEFECT_PREFIXES):
+            return "FAIL"
+    return "PASS"
 
 
 def _load_pose(pose_sdf: Path) -> Chem.Mol:
@@ -176,6 +198,63 @@ def _check_bond_lengths(mol: Chem.Mol) -> list[PoseCheckIssue]:
     return issues
 
 
+def _check_aromatic_planarity(mol: Chem.Mol, max_dev: float = 0.15) -> list[PoseCheckIssue]:
+    """Check that 5- and 6-membered aromatic rings remain planar within ``max_dev`` Å."""
+    if mol.GetNumConformers() == 0:
+        return []
+    try:
+        mol_copy = Chem.Mol(mol)
+        mol_copy.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(mol_copy)
+        Chem.SetAromaticity(mol_copy)
+        rings = mol_copy.GetRingInfo().AtomRings()
+    except Exception:
+        return []
+    conf = mol.GetConformer()
+    worst_dev = 0.0
+    worst_ring: tuple[int, ...] | None = None
+    for ring in rings:
+        if len(ring) not in (5, 6):
+            continue
+        if not all(mol_copy.GetAtomWithIdx(idx).GetIsAromatic() for idx in ring):
+            continue
+        coords = np.array(
+            [
+                [
+                    conf.GetAtomPosition(idx).x,
+                    conf.GetAtomPosition(idx).y,
+                    conf.GetAtomPosition(idx).z,
+                ]
+                for idx in ring
+            ],
+            dtype=float,
+        )
+        centroid = coords.mean(axis=0)
+        centered = coords - centroid
+        try:
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+        except Exception:
+            continue
+        normal = vh[-1]
+        devs = np.abs(centered @ normal)
+        dev = float(np.max(devs))
+        if dev > max_dev and dev > worst_dev:
+            worst_dev = dev
+            worst_ring = ring
+    if worst_ring is not None:
+        return [
+            PoseCheckIssue(
+                rule="aromatic_planarity",
+                severity="error",
+                message=(
+                    f"芳香环非平面畸变：环原子 {list(worst_ring)} 最大偏离平面 "
+                    f"{worst_dev:.3f} Å（> {max_dev:.2f} Å）。"
+                ),
+            )
+        ]
+    return []
+
+
 def _check_out_of_box(mol: Chem.Mol, box: Box | None) -> list[PoseCheckIssue]:
     if box is None:
         return []
@@ -232,7 +311,12 @@ def check_pose(
                 origin="analysis.posecheck.check_pose",
             )
     mol = _load_pose(pose_sdf)
-    issues = _check_clashes(mol) + _check_bond_lengths(mol) + _check_out_of_box(mol, box)
+    issues = (
+        _check_clashes(mol)
+        + _check_bond_lengths(mol)
+        + _check_aromatic_planarity(mol)
+        + _check_out_of_box(mol, box)
+    )
     ok = not any(i.severity == "error" for i in issues)
     if degraded_reason is not None:
         issues = [

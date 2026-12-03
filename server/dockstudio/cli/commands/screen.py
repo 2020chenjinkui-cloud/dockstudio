@@ -53,11 +53,20 @@ from ...logging import get_logger
 from ...models import (
     ANCHOR_MODES,
     ANCHOR_TYPED_KINDS,
+    ECR_PROFILE_DEFAULT,
+    ECR_PROFILE_NATURAL_PRODUCT,
+    ECR_PROFILES,
     STRAIN_CHEMOTYPES,
+    STRAIN_SOLVENT_MODES,
+    STRAIN_SOLVENT_OBC2,
+    TCM_TRACK_DUAL,
+    TCM_TRACK_MODES,
     Box,
     DockParams,
     ScreeningCandidateRow,
     ScreeningConfig,
+    format_anchor_motif_group,
+    parse_anchor_motifs,
     parse_typed_anchors,
 )
 from ...prep.library import DEFAULT_PHYSIOLOGICAL_PH, prepare_library
@@ -1020,9 +1029,10 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             # keeps the documented default (or a programmatic override).
             tier1_affinity_ratio=float(overrides.get("tier1_affinity_ratio", 0.15)),
             sile_exponent=float(overrides.get("sile_exponent", 0.3)),
-            # P1-10: the wizard does not prompt for these; a programmatic caller
+            # P1-10 / P1.5: the wizard does not prompt for these; a programmatic caller
             # (API/REPL/tests) may still pass them through ``overrides``.
             ecr_weights=resolve_ecr_weights(overrides.get("ecr_weights")),
+            ecr_profile=resolve_ecr_profile(overrides.get("ecr_profile"), tcm_mode=tcm_mode),
             ecr_sigma=resolve_ecr_sigma(overrides.get("ecr_sigma")),
             ecr_sigma_fraction=(
                 float(overrides["ecr_sigma_fraction"])
@@ -1038,6 +1048,7 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             # (positivity: the wizard only tunes the threshold) while a
             # programmatic override can still select veto / a hard cap.
             strain_mode=str(overrides.get("strain_mode", DEFAULT_STRAIN_MODE)),
+            strain_solvent=resolve_strain_solvent(overrides.get("strain_solvent")),
             strain_hard_cap_kcal=(
                 float(overrides["strain_hard_cap_kcal"])
                 if overrides.get("strain_hard_cap_kcal") is not None
@@ -1047,11 +1058,16 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 overrides.get("strain_threshold_overrides")
             ),
             anchor_residues=parsed_anchors,
-            # P1-11: anchor semantics + PLIP Tier-3 pass (validated above).
+            # P1-11 / P1.5: anchor semantics + PLIP Tier-3 pass + multi-dentate motifs.
             anchor_mode=_anchor_mode,
             anchor_typed=_anchor_typed,
+            anchor_motifs=resolve_anchor_motifs(overrides.get("anchor_motifs")),
             enable_plip_tier3=bool(overrides.get("enable_plip_tier3", True)),
             plip_tier3_top_n=_plip_top_n,
+            tcm_track=resolve_tcm_track(overrides.get("tcm_track")),
+            tcm_track_quota=resolve_tcm_track_quota(
+                overrides.get("tcm_track_quota"), tcm_mode=tcm_mode
+            ),
             # P1-10: Tier-1 search depth (validated above, before any prompt).
             tier1_exhaustiveness=_tier1_depth,
             enable_gnina_rescore=enable_gnina,
@@ -1161,6 +1177,62 @@ ANCHOR_MODE_CHOICES = ANCHOR_MODES
 DEFAULT_ANCHOR_MODE = "contact"
 DEFAULT_PLIP_TIER3_TOP_N = 100
 
+STRAIN_SOLVENT_CHOICES = STRAIN_SOLVENT_MODES
+DEFAULT_STRAIN_SOLVENT = STRAIN_SOLVENT_OBC2
+ECR_PROFILE_CHOICES = ECR_PROFILES
+TCM_TRACK_CHOICES = TCM_TRACK_MODES
+DEFAULT_TCM_TRACK = TCM_TRACK_DUAL
+
+
+def resolve_strain_solvent(value: str | None) -> str:
+    mode = str(value or DEFAULT_STRAIN_SOLVENT).strip().lower()
+    if mode not in STRAIN_SOLVENT_CHOICES:
+        raise ValueError(f"strain_solvent must be one of {STRAIN_SOLVENT_CHOICES}, got {value!r}")
+    return mode
+
+
+def resolve_anchor_motifs(value: str | list[str] | None) -> list[str]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return []
+    return [format_anchor_motif_group(g) for g in parse_anchor_motifs(value)]
+
+
+def resolve_anchor_motifs_for_click(
+    ctx: click.Context, param: click.Parameter, value: str | None
+) -> list[str]:
+    try:
+        return resolve_anchor_motifs(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
+
+
+def resolve_ecr_profile(value: str | None, *, tcm_mode: bool = False) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ECR_PROFILE_NATURAL_PRODUCT if tcm_mode else ECR_PROFILE_DEFAULT
+    profile = str(value).strip().lower()
+    if profile not in ECR_PROFILE_CHOICES:
+        raise ValueError(f"ecr_profile must be one of {ECR_PROFILE_CHOICES}, got {value!r}")
+    return profile
+
+
+def resolve_tcm_track(value: str | None) -> str:
+    track = str(value or DEFAULT_TCM_TRACK).strip().lower()
+    if track not in TCM_TRACK_CHOICES:
+        raise ValueError(f"tcm_track must be one of {TCM_TRACK_CHOICES}, got {value!r}")
+    return track
+
+
+def resolve_tcm_track_quota(value: float | None, *, tcm_mode: bool = False) -> float:
+    if value is None:
+        return 0.5 if tcm_mode else 0.0
+    try:
+        quota = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"tcm_track_quota must be a number, got {value!r}") from exc
+    if not math.isfinite(quota) or not (0.0 <= quota <= 1.0):
+        raise ValueError(f"tcm_track_quota must be in [0.0, 1.0], got {value!r}")
+    return quota
+
 
 def resolve_anchor_mode(value: str | None) -> str:
     """Validate ``--anchor-mode`` at the entry point (fail closed, normalised).
@@ -1215,14 +1287,18 @@ def resolve_plip_tier3_top_n(value: int | None) -> int:
     return top_n
 
 
-def resolve_ecr_weights(value: str | None) -> dict[str, float]:
-    """Validate/normalise ``--ecr-weights`` at the entry point (P1-10).
+def resolve_ecr_weights(value: str | dict[str, float] | None) -> dict[str, float]:
+    """Validate/normalise ``--ecr-weights`` at the entry point (P1-10 / P1.5).
 
-    Routed through :func:`parse_ecr_weights` so the CLI and the API cannot diverge:
-    unknown metric names are warned about and dropped, an empty spec yields the
-    documented default set, and the result is normalised to sum to 1.0 before it
-    ever reaches ``ScreeningConfig``.
+    Empty/``None`` returns ``{}`` so ``ScreeningConfig.ecr_profile`` governs the
+    weight preset unless an explicit override was supplied.
     """
+    if (
+        value is None
+        or (isinstance(value, str) and not value.strip())
+        or (isinstance(value, dict) and not value)
+    ):
+        return {}
     return parse_ecr_weights(value)
 
 
@@ -1507,6 +1583,12 @@ def run_screen_headless(
     ecr_weights: str | dict[str, float] | None = None,
     ecr_sigma: float | None = None,
     ecr_sigma_fraction: float | None = None,
+    # P1.5 MD-feedback capabilities (§9.2).
+    strain_solvent: str = DEFAULT_STRAIN_SOLVENT,
+    anchor_motifs: str | list[str] | None = None,
+    ecr_profile: str | None = None,
+    tcm_track: str = DEFAULT_TCM_TRACK,
+    tcm_track_quota: float | None = None,
 ) -> int:
     """Executes high-throughput screening in non-interactive headless mode."""
     # P0b-6/7: validate before touching the filesystem/engine so a programmatic
@@ -1527,6 +1609,11 @@ def run_screen_headless(
     if anchor_mode == "typed" and not typed_anchors:
         raise ValueError("--anchor-mode typed requires at least one --anchor-typed entry")
     plip_top_n = resolve_plip_tier3_top_n(plip_tier3_top_n)
+    resolved_strain_solvent = resolve_strain_solvent(strain_solvent)
+    resolved_anchor_motifs = resolve_anchor_motifs(anchor_motifs)
+    resolved_ecr_profile = resolve_ecr_profile(ecr_profile, tcm_mode=tcm_mode)
+    resolved_tcm_track = resolve_tcm_track(tcm_track)
+    resolved_tcm_quota = resolve_tcm_track_quota(tcm_track_quota, tcm_mode=tcm_mode)
     settings = get_settings()
     registry = PrepareRegistry(settings)
     prep_workers = resolve_prep_workers(prep_workers)
@@ -1597,6 +1684,11 @@ def run_screen_headless(
         _typed_label = _typed_spec.rsplit(":", 1)[0]
         if _typed_label not in parsed_anchors:
             parsed_anchors.append(_typed_label)
+    for _motif_group in parse_anchor_motifs(resolved_anchor_motifs):
+        for _tooth in _motif_group.teeth:
+            _tooth_label = _tooth.rsplit(":", 1)[0]
+            if _tooth_label not in parsed_anchors:
+                parsed_anchors.append(_tooth_label)
 
     resolved_engine = _resolve_engine(engine_name)
     total_cpu = cpu or max(2, min(os.cpu_count() or 4, 16))
@@ -1616,8 +1708,9 @@ def run_screen_headless(
         # P1-9: SILE Top X% ∪ Affinity Top Y%; 0.0 reproduces the P0 single track.
         tier1_affinity_ratio=float(tier1_affinity_ratio),
         sile_exponent=float(sile_exponent),
-        # P1-10: normalised at the entry point; empty -> documented default set.
+        # P1-10: normalised at the entry point; empty -> profile preset.
         ecr_weights=resolve_ecr_weights(ecr_weights),
+        ecr_profile=resolved_ecr_profile,
         ecr_sigma=resolve_ecr_sigma(ecr_sigma),
         ecr_sigma_fraction=(float(ecr_sigma_fraction) if ecr_sigma_fraction is not None else None),
         tier1_max_candidates=2 if demo else int(tier1_max),
@@ -1626,14 +1719,18 @@ def run_screen_headless(
         tier2_max_candidates=2 if demo else int(tier2_max),
         max_strain_kcal=strain_threshold,
         strain_mode=str(strain_mode),  # P1-9: Literal-validated in the constructor
+        strain_solvent=resolved_strain_solvent,
         strain_hard_cap_kcal=strain_hard_cap_kcal,
         strain_thresholds_by_chemotype=_strain_overrides,
         anchor_residues=parsed_anchors,
-        # P1-11: anchor semantics + PLIP Tier-3 pass.
+        # P1-11 / P1.5: anchor semantics + PLIP Tier-3 pass + multi-dentate motifs.
         anchor_mode=anchor_mode,
         anchor_typed=typed_anchors,
+        anchor_motifs=resolved_anchor_motifs,
         enable_plip_tier3=bool(enable_plip_tier3),
         plip_tier3_top_n=plip_top_n,
+        tcm_track=resolved_tcm_track,
+        tcm_track_quota=resolved_tcm_quota,
         # P1-10: Tier-1 search depth (4 = the historical cheap pass, 8 = balance).
         tier1_exhaustiveness=tier1_depth,
         enable_gnina_rescore=enable_gnina_rescore,
@@ -1667,6 +1764,11 @@ def run_screen_headless(
     )
     _typed_desc = f" · typed 锚点={', '.join(typed_anchors)}" if anchor_mode == "typed" else ""
     console.print(f"[dim]锚点语义: {anchor_mode}{_typed_desc} · PLIP: {_plip_desc}[/dim]")
+    console.print(
+        f"[dim]P1.5 策略: strain_solvent={resolved_strain_solvent} · "
+        f"ecr_profile={resolved_ecr_profile} · tcm_track={resolved_tcm_track} "
+        f"(quota={resolved_tcm_quota:g})[/dim]"
+    )
     if not no_tiered_funnel:
         console.print(
             f"[dim]漏斗上限: Tier1 max={2 if demo else int(tier1_max)} · Tier2 max={2 if demo else int(tier2_max)} · "
@@ -2075,6 +2177,43 @@ def run_screen_headless(
     default=False,
     help="关闭 pH 7.4 质子化, 保留中性标准态 (与 --physiological-ph 同时给出时本开关优先)",
 )
+# ---- P1.5 options (MD-feedback §9.2) ----
+@click.option(
+    "--strain-solvent",
+    type=click.Choice(STRAIN_SOLVENT_CHOICES, case_sensitive=False),
+    default=DEFAULT_STRAIN_SOLVENT,
+    show_default=True,
+    help="张力能溶剂模型: obc2=隐式溶剂(无OpenMM自动退为soft), soft=糖苷/多羟基软豁免, none=纯真空MMFF94s",
+)
+@click.option(
+    "--anchor-motifs",
+    type=str,
+    default="",
+    callback=resolve_anchor_motifs_for_click,
+    help=(
+        "多齿协同 PLIP 药效团组 (';' 分隔组, '+' 协同AND, '|' 可替代OR), "
+        "如 'hinge=GLU179:A+MET181:A:hbond;cat=LYS131:A|ASP247:A:any'"
+    ),
+)
+@click.option(
+    "--ecr-profile",
+    type=click.Choice(ECR_PROFILE_CHOICES, case_sensitive=False),
+    default=None,
+    help="OOD 感知 ECR 权重预设 (default|natural-product|kinase; --tcm-mode 默认 natural-product)",
+)
+@click.option(
+    "--tcm-track",
+    type=click.Choice(TCM_TRACK_CHOICES, case_sensitive=False),
+    default=DEFAULT_TCM_TRACK,
+    show_default=True,
+    help="TCM 糖苷原型 vs 苷元赛道竞争模式: dual|glycoside|aglycone",
+)
+@click.option(
+    "--tcm-track-quota",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=None,
+    help="dual 模式下糖苷赛道保底配额比例 (0-1; --tcm-mode 默认 0.5)",
+)
 def screen_cli(
     receptor: Path | None,
     library: Path | None,
@@ -2121,6 +2260,11 @@ def screen_cli(
     macrocycle_mode: str,
     physiological_ph: float,
     no_ph_correction: bool,
+    strain_solvent: str,
+    anchor_motifs: list[str],
+    ecr_profile: str | None,
+    tcm_track: str,
+    tcm_track_quota: float | None,
 ) -> int:
     """Click entrypoint for `/screen` command."""
     try:
@@ -2181,6 +2325,11 @@ def screen_cli(
                 macrocycle_mode=macrocycle_mode,
                 physiological_ph=physiological_ph,
                 no_ph_correction=no_ph_correction,
+                strain_solvent=strain_solvent,
+                anchor_motifs=anchor_motifs,
+                ecr_profile=ecr_profile,
+                tcm_track=tcm_track,
+                tcm_track_quota=tcm_track_quota,
             )
             if rc != 0:
                 sys.exit(rc)
@@ -2218,6 +2367,11 @@ def screen_cli(
             anchor_typed=anchor_typed,
             enable_plip_tier3=enable_plip_tier3,
             plip_tier3_top_n=plip_tier3_top_n,
+            strain_solvent=strain_solvent,
+            anchor_motifs=anchor_motifs,
+            ecr_profile=ecr_profile,
+            tcm_track=tcm_track,
+            tcm_track_quota=tcm_track_quota,
         )
         if rc != 0:
             sys.exit(rc)

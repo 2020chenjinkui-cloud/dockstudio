@@ -731,6 +731,146 @@ def parse_typed_anchors(specs: str | list[str] | tuple[str, ...] | None) -> list
     return normalised
 
 
+# ---------------------------------------------------------------------------
+# P1.5 constants & strict parsers (MD-feedback §9.2)
+# ---------------------------------------------------------------------------
+
+STRAIN_SOLVENT_NONE = "none"
+STRAIN_SOLVENT_OBC2 = "obc2"
+STRAIN_SOLVENT_SOFT = "soft"
+STRAIN_SOLVENT_MODES: tuple[str, ...] = (
+    STRAIN_SOLVENT_NONE,
+    STRAIN_SOLVENT_OBC2,
+    STRAIN_SOLVENT_SOFT,
+)
+
+STRAIN_METHOD_OBC2 = "obc2"
+STRAIN_METHOD_SOFT = "mmff94s_soft"
+STRAIN_METHOD_VACUUM = "mmff94s_vacuum"
+
+ECR_PROFILE_DEFAULT = "default"
+ECR_PROFILE_NATURAL_PRODUCT = "natural-product"
+ECR_PROFILE_KINASE = "kinase"
+ECR_PROFILES: tuple[str, ...] = (
+    ECR_PROFILE_DEFAULT,
+    ECR_PROFILE_NATURAL_PRODUCT,
+    ECR_PROFILE_KINASE,
+)
+
+TCM_TRACK_DUAL = "dual"
+TCM_TRACK_GLYCOSIDE = "glycoside"
+TCM_TRACK_AGLYCONE = "aglycone"
+TCM_TRACK_MODES: tuple[str, ...] = (
+    TCM_TRACK_DUAL,
+    TCM_TRACK_GLYCOSIDE,
+    TCM_TRACK_AGLYCONE,
+)
+TCM_TRACK_NON_GLYCOSIDE = "non_glycoside"
+
+
+class AnchorMotifGroup(BaseModel):
+    """Parsed multi-dentate PLIP pharmacophore motif group (P1.5 §9.2.1)."""
+
+    name: str
+    operator: Literal["and", "or"]
+    teeth: list[str]
+    weight: float = 1.0
+
+
+def _split_motif_teeth(body: str) -> tuple[str, list[str]]:
+    has_plus = "+" in body
+    has_pipe = "|" in body
+    if has_plus and has_pipe:
+        raise ValueError(
+            f"anchor motif group cannot mix '+' and '|' in one group: {body!r}; "
+            "split into separate ';' groups"
+        )
+    if has_plus:
+        op = "and"
+        raw_parts = [p.strip() for p in body.split("+") if p.strip()]
+    elif has_pipe:
+        op = "or"
+        raw_parts = [p.strip() for p in body.split("|") if p.strip()]
+    else:
+        op = "or"
+        raw_parts = [body.strip()] if body.strip() else []
+    if not raw_parts:
+        raise ValueError(f"anchor motif group has no residues: {body!r}")
+
+    # Support shared trailing ':TYPE' (e.g. GLU179:A+MET181:A:hbond) as well as
+    # per-tooth ':TYPE' (e.g. GLU179:A:hbond+MET181:A:hbond).
+    shared_kind: str | None = None
+    last_fields = raw_parts[-1].split(":")
+    if len(last_fields) == 3 and all(p.count(":") == 1 for p in raw_parts[:-1]):
+        shared_kind = last_fields[2].strip()
+
+    teeth: list[str] = []
+    for part in raw_parts:
+        if part.count(":") == 1 and shared_kind is not None:
+            candidate = f"{part}:{shared_kind}"
+        else:
+            candidate = part
+        label, _chain, kind = parse_typed_anchor(candidate)
+        teeth.append(f"{label}:{kind}")
+    return op, teeth
+
+
+def parse_anchor_motifs(
+    specs: str | list[str] | tuple[str, ...] | None,
+) -> list[AnchorMotifGroup]:
+    """Parse ``--anchor-motifs`` into validated :class:`AnchorMotifGroup` entries.
+
+    Syntax: ``[name[@weight]=]RES:CHAIN(+|...|)RES:CHAIN[:TYPE];...``
+    Examples:
+      * ``hinge=GLU179:A+MET181:A:hbond;cat=LYS131:A|ASP247:A:any``
+      * ``hinge@2.0=GLU179:A:hbond+MET181:A:hbond``
+    """
+    if specs is None:
+        return []
+    if isinstance(specs, str):
+        chunks = [c.strip() for c in specs.split(";") if c.strip()]
+    else:
+        chunks = [str(c).strip() for c in specs if str(c).strip()]
+
+    groups: list[AnchorMotifGroup] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        name = f"motif_{idx}"
+        weight = 1.0
+        body = chunk
+        if "=" in chunk:
+            header, _, body = chunk.partition("=")
+            header = header.strip()
+            body = body.strip()
+            if not header:
+                raise ValueError(f"anchor motif group has empty name before '=': {chunk!r}")
+            if "@" in header:
+                name_raw, _, weight_raw = header.partition("@")
+                name = name_raw.strip()
+                if not name:
+                    raise ValueError(f"anchor motif group has empty name in {chunk!r}")
+                try:
+                    weight = float(weight_raw.strip())
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"invalid weight {weight_raw!r} in anchor motif {chunk!r}"
+                    ) from exc
+                if not math.isfinite(weight) or weight <= 0.0:
+                    raise ValueError(f"anchor motif weight must be finite and > 0, got {weight!r}")
+            else:
+                name = header
+        op, teeth = _split_motif_teeth(body)
+        groups.append(AnchorMotifGroup(name=name, operator=op, teeth=teeth, weight=weight))
+    return groups
+
+
+def format_anchor_motif_group(group: AnchorMotifGroup) -> str:
+    """Format an :class:`AnchorMotifGroup` into its canonical single-group string."""
+    sep = "+" if group.operator == "and" else "|"
+    body = sep.join(group.teeth)
+    prefix = group.name if math.isclose(group.weight, 1.0) else f"{group.name}@{group.weight:g}"
+    return f"{prefix}={body}"
+
+
 class ScreeningConfig(BaseModel):
     """三级漏斗高通量虚拟筛选配置。"""
 
@@ -844,6 +984,16 @@ class ScreeningConfig(BaseModel):
     #: Kept separate from :attr:`anchor_residues` so the P0 field keeps its exact
     #: documented format; ``anchor_mode="typed"`` reads this list.
     anchor_typed: list[str] = Field(default_factory=list)
+    #: Multi-dentate PLIP pharmacophore motif specification (P1.5 §9.2.1),
+    #: e.g. ``["hinge=GLU179:A:hbond+MET181:A:hbond", "cat=LYS131:A:any|ASP247:A:any"]``.
+    anchor_motifs: list[str] = Field(default_factory=list)
+    #: Solvent model for conformational strain evaluation (P1.5 §9.2.2).
+    strain_solvent: Literal["none", "obc2", "soft"] = STRAIN_SOLVENT_OBC2
+    #: OOD-aware ECR weight preset (P1.5 §9.2.3).
+    ecr_profile: Literal["default", "natural-product", "kinase"] = ECR_PROFILE_DEFAULT
+    #: TCM glycoside vs aglycone/non-glycoside competition track & quota (P1.5 §9.2.5).
+    tcm_track: Literal["dual", "glycoside", "aglycone"] = TCM_TRACK_DUAL
+    tcm_track_quota: float = Field(default=0.0, ge=0.0, le=1.0)
     #: Run the isolated PLIP pass on Tier-3 candidates (P1-11).  Default **on**,
     #: but only for the first :attr:`plip_tier3_top_n` candidates of the delivered
     #: ranking (Top 100), because PLIP costs ~0.5-4 s per pose.  A missing/broken
@@ -968,13 +1118,18 @@ class ScreeningConfig(BaseModel):
           target set instead of matching nothing.
         """
         typed = parse_typed_anchors(self.anchor_typed)
+        motifs = parse_anchor_motifs(self.anchor_motifs)
         if self.anchor_mode == ANCHOR_MODE_TYPED and not typed:
             raise ValueError(
                 "anchor_mode='typed' requires at least one --anchor-typed 'RES:CHAIN:TYPE' entry"
             )
         self.anchor_typed = typed
-        if typed:
+        self.anchor_motifs = [format_anchor_motif_group(g) for g in motifs]
+        if typed or motifs:
             labels = [spec.rsplit(":", 1)[0] for spec in typed]
+            for group in motifs:
+                for tooth in group.teeth:
+                    labels.append(tooth.rsplit(":", 1)[0])
             existing = [str(a).strip().upper() for a in self.anchor_residues if str(a).strip()]
             for label in labels:
                 if label not in existing:
@@ -1059,6 +1214,15 @@ class ScreeningCandidateRow(BaseModel):
     plip_anchor_hbonds: int | None = None
     plip_hydrophobic: int | None = None
     plip_pi_salt_bridge: int | None = None
+    # --- P1.5 MD-feedback columns (§9.2) ---
+    strain_method: str = ""
+    geometry_defect_gate: str = "PASS"
+    plip_motif_score: float | None = None
+    plip_bidentate_hit: bool | None = None
+    plip_matched_motifs: str = ""
+    tcm_track: str = TCM_TRACK_NON_GLYCOSIDE
+    track_rank: int = 0
+    is_track_rep: bool = False
 
     def model_post_init(self, __context: Any, /) -> None:
         """Derive ``track`` from ``derivative_type`` (single source of truth).
