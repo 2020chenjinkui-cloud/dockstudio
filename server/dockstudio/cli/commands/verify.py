@@ -30,6 +30,7 @@ from rdkit.Chem import AllChem
 from rich.table import Table
 
 from ...models import Box, DockParams
+from ...seeds import generate_seed, generate_seeds
 from ..ui import (
     ICON_ERROR,
     ICON_SUCCESS,
@@ -618,8 +619,8 @@ def _verify_t2(
     options: dict[str, Any] | None,
 ) -> TestResult:
     """T2: Stochastic Sensitivity Check (3 seeds)."""
-    base_seed = conf.seed or 42
-    seeds = [base_seed, base_seed + 1000, base_seed + 2000]
+    base_seed = conf.seed if conf.seed is not None else generate_seed()
+    seeds = [base_seed, *generate_seeds(2, exclude={base_seed})]
     engine = options.get("engine") if options else None
 
     if engine is None and (options and options.get("recalculate")):

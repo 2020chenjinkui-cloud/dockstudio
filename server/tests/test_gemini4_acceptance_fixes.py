@@ -997,7 +997,9 @@ def test_polyphenol_pose_restore_does_not_fake_high_strain() -> None:
     # --- 正向：多酚不得再被伪造高张力 ------------------------------------
     forward_measurements: dict[str, tuple[float, bool, float]] = {}
     for name, smiles in POLYPHENOL_RESTORE_CASES:
-        relaxed_mol, baseline = generate_conformers_and_min_energy(Chem.MolFromSmiles(smiles))
+        relaxed_mol, baseline = generate_conformers_and_min_energy(
+            Chem.MolFromSmiles(smiles), seed=42
+        )
         strain, is_high, heavy_rmsd = _restored_pose_strain(smiles, relaxed_mol, baseline)
         forward_measurements[name] = (strain, is_high, heavy_rmsd)
         assert heavy_rmsd <= _POLYPHENOL_MAX_HEAVY_RMSD, (
@@ -1012,7 +1014,9 @@ def test_polyphenol_pose_restore_does_not_fake_high_strain() -> None:
 
     # 对照分子：修复前后都应接近 0（问题域仅限多酚氢键网络）
     for name, smiles in POLYPHENOL_RESTORE_CONTROLS:
-        relaxed_mol, baseline = generate_conformers_and_min_energy(Chem.MolFromSmiles(smiles))
+        relaxed_mol, baseline = generate_conformers_and_min_energy(
+            Chem.MolFromSmiles(smiles), seed=42
+        )
         strain, is_high, heavy_rmsd = _restored_pose_strain(smiles, relaxed_mol, baseline)
         assert heavy_rmsd <= _POLYPHENOL_MAX_HEAVY_RMSD
         assert strain <= 0.5, f"{name}: 对照分子 ΔE_strain={strain:.3f} 异常"

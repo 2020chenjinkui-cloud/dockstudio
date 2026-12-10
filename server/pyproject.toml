@@ -48,7 +48,12 @@ dockstudio = "dockstudio.cli:main"
 include = ["dockstudio*"]
 
 [tool.setuptools.package-data]
-dockstudio = ["demo_data/*.pdb", "demo_data/*.smi", "demo_data/*.txt"]
+dockstudio = [
+    "demo_data/*.pdb",
+    "demo_data/*.smi",
+    "demo_data/*.txt",
+    "analysis/report_assets/*",
+]
 
 [tool.ruff]
 line-length = 100

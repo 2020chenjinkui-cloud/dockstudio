@@ -73,6 +73,7 @@ from ...models import (
 )
 from ...prep.library import DEFAULT_PHYSIOLOGICAL_PH, prepare_library
 from ...prep.receptor import prepare_receptor
+from ...seeds import generate_seed, generate_seeds, parse_seeds_spec
 from ..ui import confirm as _ui_confirm
 from ..ui import (
     console,
@@ -214,7 +215,7 @@ def _prompt_text(message: str, default: str = "") -> str:
 
 def _select_docking_params(settings: Any) -> tuple[str, str, DockParams]:
     """Select engine and parameters (for backward compatibility and test monkeypatching)."""
-    return "vina", "vina", DockParams(exhaustiveness=8, num_modes=9, cpu=2, seed=42, scoring="vina")
+    return "vina", "vina", DockParams(exhaustiveness=8, num_modes=9, cpu=2, seed=generate_seed(), scoring="vina")
 
 
 # ---------------------------------------------------------------------------
@@ -839,7 +840,9 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             tier1_ratio = overrides.get("tier1_ratio", 0.5)
             tier2_ratio = overrides.get("tier2_ratio", 0.5)
             parsed_seeds = (
-                [custom_params.seed] if (custom_params and custom_params.seed is not None) else [42]
+                [custom_params.seed]
+                if (custom_params and custom_params.seed is not None)
+                else generate_seeds(1)
             )
             strain_threshold = overrides.get("strain_threshold", 8.0)
             enable_gnina = False
@@ -867,19 +870,19 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
             if preset_idx == 0:
                 tier1_ratio = 0.15
                 tier2_ratio = 0.02
-                parsed_seeds = [42, 1024, 2026]
+                parsed_seeds = generate_seeds(3)
                 strain_threshold = 8.0
                 enable_gnina = True
             elif preset_idx == 1:
                 tier1_ratio = 0.10
                 tier2_ratio = 0.01
-                parsed_seeds = [42, 1024]
+                parsed_seeds = generate_seeds(2)
                 strain_threshold = 10.0
                 enable_gnina = False
             elif preset_idx == 2:
                 tier1_ratio = 0.20
                 tier2_ratio = 0.05
-                parsed_seeds = [42, 1024, 2026]
+                parsed_seeds = generate_seeds(3)
                 strain_threshold = 6.0
                 enable_gnina = True
             else:
@@ -887,12 +890,9 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 tier1_ratio = float(t1_str) if t1_str else 0.15
                 t2_str = _prompt_text("Tier 2 精筛晋级比例 (0.001~0.5)", default="0.02")
                 tier2_ratio = float(t2_str) if t2_str else 0.02
-                seeds_str = _prompt_text("Tier 2 随机种子列表 (逗号分隔)", default="42,1024,2026")
-                parsed_seeds = [int(s.strip()) for s in seeds_str.split(",") if s.strip()] or [
-                    42,
-                    1024,
-                    2026,
-                ]
+                default_seeds_str = ",".join(str(s) for s in generate_seeds(3))
+                seeds_str = _prompt_text("Tier 2 随机种子列表 (逗号分隔)", default=default_seeds_str)
+                parsed_seeds = parse_seeds_spec(seeds_str, default_count=3)
                 strain_str = _prompt_text("配体张力能上限 (kcal/mol)", default="8.0")
                 strain_threshold = float(strain_str) if strain_str else 8.0
                 enable_gnina = confirm("Tier 3 是否启用 GNINA CNN 正交重打分?", default=True)
@@ -1685,7 +1685,7 @@ def run_screen_headless(
             )
         return 1
 
-    parsed_seeds = [int(s.strip()) for s in seeds_str.split(",") if s.strip()] or [42, 1024, 2026]
+    parsed_seeds = parse_seeds_spec(seeds_str, default_count=3)
     parsed_anchors = [
         a.strip().upper() for a in anchor_residues_str.replace(";", ",").split(",") if a.strip()
     ]
@@ -2052,9 +2052,9 @@ def run_screen_headless(
 @click.option(
     "--seeds",
     type=str,
-    default="42,1024,2026",
-    show_default=True,
-    help="Tier 2 多 seed 随机种子列表，逗号分隔",
+    default="",
+    show_default=False,
+    help="Tier 2 多 seed 随机种子列表，逗号分隔（留空或填 auto 时默认由操作系统 CSPRNG 生成 3 个唯一种子）",
 )
 @click.option(
     "--strain-threshold",

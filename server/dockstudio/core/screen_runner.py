@@ -117,6 +117,7 @@ from ..prep.macrocycle import (
     routing_explanation,
     write_closed_ring_sdf,
 )
+from ..seeds import generate_seed, generate_seeds
 
 log = get_logger("core.screen_runner")
 
@@ -4049,8 +4050,13 @@ class ScreeningRunner:
                 self.config.cpu, self.cpu_per_job, len(pending_items)
             )
             box = self.config.box or Box(center=(0, 0, 0), size=(20, 20, 20))
+            single_seed = (
+                self.config.tier2_seeds[0]
+                if self.config.tier2_seeds
+                else self.config.tier1_seed
+            )
             params = DockParams(
-                exhaustiveness=8, num_modes=9, cpu=cpu_per_job, scoring="vina", seed=42
+                exhaustiveness=8, num_modes=9, cpu=cpu_per_job, scoring="vina", seed=single_seed
             )
 
             if self._use_native_batch():
@@ -4540,7 +4546,7 @@ class ScreeningRunner:
             "exhaustiveness": depth,
             "num_modes": 1,
             "scoring": "vina",
-            "seed": 42,
+            "seed": self.config.tier1_seed,
         }
         if cpu is not None:
             kwargs["cpu"] = cpu
@@ -4718,7 +4724,9 @@ class ScreeningRunner:
         tier2_dir.mkdir(parents=True, exist_ok=True)
         total = len(tier1_passed)
         t_start = time.time()
-        seeds = self.config.tier2_seeds or [42, 1024, 2026]
+        if not self.config.tier2_seeds:
+            self.config.tier2_seeds = generate_seeds(3)
+        seeds = self.config.tier2_seeds
         box = self.config.box or Box(center=(0, 0, 0), size=(20, 20, 20))
 
         tier2_results: list[dict[str, Any]] = []
@@ -6196,7 +6204,11 @@ class ScreeningRunner:
         # 2. Export conf.txt for /verify T1, T2, T4, D5
         conf_path = self.out_dir / "conf.txt"
         box = self.config.box or Box(center=(0.0, 0.0, 0.0), size=(20.0, 20.0, 20.0))
-        seed_val = self.config.tier2_seeds[0] if (self.config and self.config.tier2_seeds) else 42
+        seed_val = (
+            self.config.tier2_seeds[0]
+            if (self.config and self.config.tier2_seeds)
+            else (self.config.tier1_seed if self.config else generate_seed())
+        )
         workers_val = getattr(self, "_effective_dock_cpu", None) or self.cpu_per_job or 2
         conf_path.write_text(
             self._conf_text(box=box, seed_val=seed_val, workers_val=workers_val),
@@ -6230,7 +6242,7 @@ class ScreeningRunner:
                     found_pdbqt = candidate_path
             if found_pdbqt is None:
                 scratch_candidates: list[Path] = []
-                for seed in self.config.tier2_seeds or [42]:
+                for seed in self.config.tier2_seeds or [seed_val]:
                     scratch_candidates.append(
                         self.out_dir / "tier2" / f"dock_{cid}" / f"seed_{seed}" / "out.pdbqt"
                     )

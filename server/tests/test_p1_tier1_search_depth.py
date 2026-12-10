@@ -245,7 +245,8 @@ class TestTier1DepthConfig:
         # Tier 1 only needs the best pose; asking for 9 would waste the pass.
         assert params.num_modes == 1
         assert params.scoring == "vina"
-        assert params.seed == 42
+        assert params.seed == runner.config.tier1_seed
+        assert 1 <= params.seed <= 2**31 - 1
 
     def test_worker_pool_passes_the_configured_depth_to_the_engine(self, tmp_path: Path) -> None:
         ligands = _make_ligands(tmp_path, ["L1", "L2"])

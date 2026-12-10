@@ -45,6 +45,7 @@ def check_pose_quality(pose_sdf: Path) -> dict[str, Any]:
 from ...config import get_settings
 from ...engines import available_engines, get_engine
 from ...models import Box, DockParams
+from ...seeds import generate_seed
 from ..ui import (
     console,
     format_affinity,
@@ -266,7 +267,7 @@ def _select_docking_params(settings: Any) -> tuple[str, str, DockParams]:
         exhaustiveness=8,
         num_modes=9,
         cpu=default_cpu,
-        seed=42,
+        seed=generate_seed(),
         scoring=scoring,
     )
     return chosen_eng.manifest.name, scoring, params

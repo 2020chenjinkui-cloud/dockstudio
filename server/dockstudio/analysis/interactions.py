@@ -146,6 +146,23 @@ def _run_plip_selected(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> lis
     return _run_plip_subprocess(protein_pdb, pose_sdf, work_dir)
 
 
+def _coords_of(obj: object) -> list[float] | None:
+    """Extract 3D Cartesian coordinates from a PLIP atom/ring/charge object."""
+    if obj is None:
+        return None
+    raw = getattr(obj, "coords", None)
+    if raw is None:
+        raw = getattr(obj, "center", None)
+    if raw is None and isinstance(obj, (tuple, list)) and len(obj) >= 3:
+        raw = obj
+    if raw is None:
+        return None
+    try:
+        return [round(float(raw[0]), 3), round(float(raw[1]), 3), round(float(raw[2]), 3)]
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def _run_plip(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> list[Interaction]:
     _patch_openbabel_for_plip()
     import plip  # noqa: F401
@@ -165,12 +182,18 @@ def _run_plip(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> list[Interac
     for bs in complex_.interaction_sets.values():
         hbonds = list(bs.hbonds_ldon) + list(bs.hbonds_pdon)
         for hb in hbonds:
+            role = "蛋白供体" if hb.protisdon else "配体供体"
+            part = "侧链" if getattr(hb, "sidechain", False) else "主链"
+            angle_val = getattr(hb, "angle", None)
             interactions.append(
                 Interaction(
                     type="hbond",
                     residue=f"{hb.restype}{hb.resnr}:{hb.reschain}",
                     distance=float(hb.distance_ad),
-                    detail="蛋白供体" if hb.protisdon else "配体供体",
+                    detail=f"{role}({part})",
+                    angle=round(float(angle_val), 1) if angle_val is not None else None,
+                    protein_coords=_coords_of(hb.d if hb.protisdon else hb.a),
+                    ligand_coords=_coords_of(hb.a if hb.protisdon else hb.d),
                 )
             )
         for hc in bs.hydrophobic_contacts:
@@ -179,6 +202,8 @@ def _run_plip(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> list[Interac
                     type="hydrophobic",
                     residue=f"{hc.restype}{hc.resnr}:{hc.reschain}",
                     distance=float(hc.distance),
+                    protein_coords=_coords_of(getattr(hc, "bsatom", None)),
+                    ligand_coords=_coords_of(getattr(hc, "ligatom", None)),
                 )
             )
         for pi in bs.pistacking:
@@ -187,14 +212,37 @@ def _run_plip(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> list[Interac
                     type="pi_stacking",
                     residue=f"{pi.restype}{pi.resnr}:{pi.reschain}",
                     distance=float(pi.distance),
+                    detail=str(getattr(pi, "type", "")),
+                    protein_coords=_coords_of(getattr(pi, "proteinring", None)),
+                    ligand_coords=_coords_of(getattr(pi, "ligandring", None)),
                 )
             )
         for sb in list(bs.saltbridge_lneg) + list(bs.saltbridge_pneg):
+            protispos = getattr(sb, "protispos", True)
+            p_obj = getattr(sb, "positive", None) if protispos else getattr(sb, "negative", None)
+            l_obj = getattr(sb, "negative", None) if protispos else getattr(sb, "positive", None)
             interactions.append(
                 Interaction(
                     type="salt_bridge",
                     residue=f"{sb.restype}{sb.resnr}:{sb.reschain}",
                     distance=float(sb.distance),
+                    detail="蛋白正电" if protispos else "配体正电",
+                    protein_coords=_coords_of(p_obj),
+                    ligand_coords=_coords_of(l_obj),
+                )
+            )
+        for pc in list(getattr(bs, "pication_laro", [])) + list(getattr(bs, "pication_paro", [])):
+            protcharged = getattr(pc, "protcharged", True)
+            p_obj = getattr(pc, "charge", None) if protcharged else getattr(pc, "ring", None)
+            l_obj = getattr(pc, "ring", None) if protcharged else getattr(pc, "charge", None)
+            interactions.append(
+                Interaction(
+                    type="pi_cation",
+                    residue=f"{pc.restype}{pc.resnr}:{pc.reschain}",
+                    distance=float(pc.distance),
+                    detail=str(getattr(pc, "type", "")),
+                    protein_coords=_coords_of(p_obj),
+                    ligand_coords=_coords_of(l_obj),
                 )
             )
         for xb in bs.halogen_bonds:
@@ -203,6 +251,8 @@ def _run_plip(protein_pdb: Path, pose_sdf: Path, work_dir: Path) -> list[Interac
                     type="halogen",
                     residue=f"{xb.restype}{xb.resnr}:{xb.reschain}",
                     distance=float(xb.distance),
+                    protein_coords=_coords_of(getattr(xb, "acc", None)),
+                    ligand_coords=_coords_of(getattr(xb, "don", None)),
                 )
             )
     return interactions
@@ -322,6 +372,8 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                             residue=label,
                             distance=round(d, 2),
                             ligand_atom_ids=[idx],
+                            protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                            ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                         )
                     )
             # hydrophobic: carbon-carbon contact with hydrophobic residue
@@ -339,6 +391,8 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                         residue=label,
                         distance=round(d, 2),
                         ligand_atom_ids=[idx],
+                        protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                        ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                     )
                 )
             # salt bridges: charged groups within 4 Å
@@ -361,6 +415,8 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                             residue=label,
                             distance=round(d, 2),
                             ligand_atom_ids=[idx],
+                            protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                            ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                         )
                     )
 
@@ -392,6 +448,8 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                                 residue=label,
                                 distance=round(d, 2),
                                 ligand_atom_ids=list(ring),
+                                protein_coords=[round(rc[0], 3), round(rc[1], 3), round(rc[2], 3)],
+                                ligand_coords=[round(c[0], 3), round(c[1], 3), round(c[2], 3)],
                             )
                         )
 

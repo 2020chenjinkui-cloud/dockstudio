@@ -69,7 +69,7 @@ def _cmd_demo() -> int:
         Path(receptor.pdbqt_path),
         Path(ligand.pdbqt_path),
         Box(center=mk1.center, size=(22.5, 22.5, 22.5)),
-        DockParams(exhaustiveness=4, num_modes=5, seed=42),
+        DockParams(exhaustiveness=4, num_modes=5),
         run_dir,
     )
     export_poses(
@@ -250,6 +250,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--out", default=None, help="输出目录 (默认 <run_dir>/review_bundle)")
     rep_p.add_argument("--top-n", type=int, default=20, help="展示 Top-N 候选数 (默认 20)")
     rep_p.add_argument("--cocrystal", default=None, help="共晶配体参考文件 (SDF/PDB)")
+    rep_p.add_argument("--receptor", default=None, help="干净受体 PDB 文件路径 (默认自动探测)")
+    rep_p.add_argument("--cross-val", default=None, help="多构象交叉验证 cross_validation_matrix.csv 路径")
+    rep_p.add_argument("--boltz-csv", default=None, help="Boltz-2 汇总 CSV 路径")
+    rep_p.add_argument("--boltz-dir", default=None, help="Boltz-2 predictions 目录，用于叠加对齐后的 3D 配体构象")
+    rep_p.add_argument("--no-plip", action="store_true", help="跳过逐分子 PLIP 3D 相互作用计算")
+    rep_p.add_argument("--no-2d", action="store_true", help="跳过二维结构图生成（可显著减小 HTML 体积）")
     rep_p.add_argument("--pse", action="store_true", help="若可用则调用 headless PyMOL 导出 .pse")
     rep_p.add_argument("--json", action="store_true", help="输出 JSON 结果")
 
@@ -466,6 +472,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.out).expanduser().resolve() if args.out else None,
             top_n=args.top_n,
             cocrystal_path=Path(args.cocrystal).expanduser().resolve() if args.cocrystal else None,
+            receptor_path=Path(args.receptor).expanduser().resolve() if args.receptor else None,
+            cross_val_csv=Path(args.cross_val).expanduser().resolve() if args.cross_val else None,
+            boltz_csv=Path(args.boltz_csv).expanduser().resolve() if args.boltz_csv else None,
+            boltz_dir=Path(args.boltz_dir).expanduser().resolve() if args.boltz_dir else None,
+            compute_plip=not bool(args.no_plip),
+            with_2d=not bool(args.no_2d),
             export_pse=bool(args.pse),
         )
         if args.json:

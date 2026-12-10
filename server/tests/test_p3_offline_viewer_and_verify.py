@@ -118,6 +118,139 @@ def test_build_offline_review_bundle_and_cli_report(
     assert cli_info["n_hits"] == 2
 
 
+def test_offline_viewer_dark_workbench_sdf_priority_and_enrichment(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import re
+    from dockstudio.models import Interaction
+
+    inter = Interaction(
+        type="hbond",
+        residue="MET181:A",
+        distance=2.85,
+        detail="蛋白供体(主链)",
+        protein_coords=[1.0, 2.0, 3.0],
+        ligand_coords=[3.8, 2.0, 3.0],
+        angle=162.4,
+    )
+    assert inter.protein_coords == [1.0, 2.0, 3.0]
+    assert inter.angle == 162.4
+
+    run_dir = tmp_path / "screen_8yp5"
+    poses_dir = run_dir / "poses"
+    raw_dir = run_dir / "tier2" / "dock_abc1"
+    poses_dir.mkdir(parents=True)
+    raw_dir.mkdir(parents=True)
+
+    (run_dir / "conf.txt").write_text(
+        "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
+        "anchor_typed = MET181:A:hbond,GLU179:A:hbond\n"
+        "anchor_motifs = hinge=GLU179:A:hbond+MET181:A:hbond\n",
+        encoding="utf-8",
+    )
+    rec_pdb = tmp_path / "clean_rec.pdb"
+    rec_pdb.write_text(
+        "ATOM      1  CA  GLU A 179       0.000   0.000   0.000  1.00 20.00           C\n"
+        "ATOM      2  CA  MET A 181       2.000   0.000   0.000  1.00 20.00           C\nEND\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "out.pdbqt").write_text("MODEL 1\nENDMDL\nMODEL 2\nENDMDL\n", encoding="utf-8")
+    (poses_dir / "pose_abc1.sdf").write_text("clean_sdf\n", encoding="utf-8")
+    (poses_dir / "pose_xyz2.sdf").write_text("hit2_sdf\n", encoding="utf-8")
+
+    csv_path = run_dir / "screening_results.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(SCREENING_RESULTS_CSV_COLUMNS))
+        w.writeheader()
+        for rank, lid, ik, clean, pose_raw in (
+            ("1", "abc1", "AAAAAAAAAAAAAA-BBBBBBBBBB-N", "1", "tier2/dock_abc1/out.pdbqt"),
+            ("2", "xyz2", "CCCCCCCCCCCCCC-DDDDDDDDDD-N", "0", "poses/pose_xyz2.sdf"),
+        ):
+            row = {c: "" for c in SCREENING_RESULTS_CSV_COLUMNS}
+            row.update(
+                {
+                    "Rank": rank,
+                    "Ligand_ID": lid,
+                    "Ligand_Name": f"Compound_{lid}",
+                    "InChIKey": ik,
+                    "Affinity_Mean_kcal_mol": "-9.8",
+                    "CNN_Score": "0.91",
+                    "ECR_Score": "0.35",
+                    "Best_Pose_Path": pose_raw,
+                    "PAINS_Clean": clean,
+                    "Is_Cluster_Rep": "1",
+                    "PLIP_Bidentate_Hit": "1",
+                    "PLIP_Anchor_HBonds": "2",
+                    "PLIP_Matched_Motifs": "hinge:2/2(GLU179:A,MET181:A)",
+                }
+            )
+            w.writerow(row)
+
+    cv_csv = tmp_path / "cross_val.csv"
+    cv_csv.write_text(
+        "ligand_key,name,8YP5.affinity,3ALN.affinity,3ALN.cnn,3ALN.ecr_rank,affinity_spread,consistent,bidentate_all_runs\n"
+        "AAAAAAAAAAAAAA,Compound_abc1,-9.8,-9.4,0.82,5,0.4,True,True\n",
+        encoding="utf-8",
+    )
+    boltz_csv = tmp_path / "boltz.csv"
+    boltz_csv.write_text(
+        "Kind,Selection_Bucket,Ligand_ID,Ligand_Name,Boltz_log_ic50,Boltz_binder_prob,Boltz_ligand_iptm,Boltz_vs_Dock_Centroid_A,Boltz_vs_Dock_RMSD_A,SMILES\n"
+        "hit,top15_ecr,xyz2,Compound_xyz2,-0.15,0.48,0.95,1.2,2.1,CCO\n"
+        "control,positive_control,CTRL_REF,Staurosporine,-1.82,0.84,0.98,,,CN\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_v2"
+    rc = cli_main(
+        [
+            "report",
+            str(run_dir),
+            "--offline-viewer",
+            "--top-n",
+            "1",
+            "--receptor",
+            str(rec_pdb),
+            "--cross-val",
+            str(cv_csv),
+            "--boltz-csv",
+            str(boltz_csv),
+            "--no-plip",
+            "--out",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["n_hits"] == 2
+    assert info["n_controls"] == 1
+
+    html_text = Path(info["hit_viewer_html"]).read_text(encoding="utf-8")
+    assert "#0f1420" in html_text
+    assert "localStorage" in html_text
+    assert "Boltz-2 正交共折叠与亲和力" in html_text
+    assert "removeAllSurfaces" in html_text
+    assert 'getElementById("cocrystalData").textContent.trim()' not in html_text
+    assert "setSyncSurface" in html_text
+    assert "getResisNearPoint" in html_text
+    assert "getResisNearModel" in html_text
+    assert "sel: { x: center[0]" not in html_text
+    assert "5Å 口袋侧链</label>" in html_text
+    assert "showDocked" in html_text
+    assert "boltzPoseLabel" in html_text
+    assert "cyanCarbon" in html_text
+
+    m = re.search(r'<script type="application/json" id="hitsMeta">(.*?)</script>', html_text, re.S)
+    assert m is not None
+    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    by_id = {h["ligand_id"]: h for h in payload["hits"]}
+    assert by_id["abc1"]["pose_fmt"] == "sdf"
+    assert by_id["abc1"]["pose_text"].strip() == "clean_sdf"
+    assert by_id["abc1"]["cross_val"]["secondary_affinity"] == "-9.4"
+    assert by_id["xyz2"]["boltz"]["binder_prob"] == "0.48"
+    assert by_id["CTRL_REF"]["kind"] == "control"
+
+
 def test_verify_t6_catches_vendor_delivery_defects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

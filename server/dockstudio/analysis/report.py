@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -423,6 +424,21 @@ def _parse_highlight_residues(spec: str) -> list[dict[str, Any]]:
 
 
 def _find_screening_pose(run_dir: Path, row: dict[str, str], idx: int) -> Path | None:
+    lig_id = (row.get("Ligand_ID") or row.get("ID") or row.get("id") or "").strip()
+    poses_dir = run_dir / "poses"
+    # Prefer clean single-conformer Meeko-reconstructed SDFs under poses/ before raw multi-model PDBQT
+    if poses_dir.is_dir():
+        for name in (
+            f"pose_{lig_id}.sdf",
+            f"{lig_id}.sdf",
+            f"{lig_id}_pose.sdf",
+            f"pose_{idx}.sdf",
+            f"pose_{idx:02d}.sdf",
+        ):
+            if lig_id or name.startswith("pose_"):
+                p = poses_dir / name
+                if p.is_file():
+                    return p
     pose_rel = (
         row.get("Best_Pose_Path") or row.get("Pose_Path") or row.get("pose_path") or ""
     ).strip()
@@ -432,35 +448,577 @@ def _find_screening_pose(run_dir: Path, row: dict[str, str], idx: int) -> Path |
             cand = run_dir / cand
         if cand.is_file():
             return cand
-    lig_id = (row.get("Ligand_ID") or row.get("ID") or row.get("id") or "").strip()
-    poses_dir = run_dir / "poses"
-    if poses_dir.is_dir():
-        for name in (
-            f"{lig_id}.sdf",
-            f"pose_{lig_id}.sdf",
-            f"{lig_id}_pose.sdf",
-            f"{lig_id}.pdbqt",
-            f"pose_{lig_id}.pdbqt",
-            f"pose_{idx}.sdf",
-            f"pose_{idx:02d}.sdf",
-        ):
-            if lig_id or name.startswith("pose_"):
-                p = poses_dir / name
-                if p.is_file():
-                    return p
+    if poses_dir.is_dir() and lig_id:
+        for name in (f"pose_{lig_id}.pdbqt", f"{lig_id}.pdbqt"):
+            p = poses_dir / name
+            if p.is_file():
+                return p
     return None
 
 
-def _resolve_run_receptor(run_dir: Path) -> Path | None:
-    for name in ("receptor_protein.pdb", "original.pdb", "receptor.pdb", "receptor.pdbqt"):
-        p = run_dir / name
-        if p.is_file():
-            return p
+def _extract_model1_pdbqt(text: str) -> str:
+    """Keep only MODEL 1 when a PDBQT file contains multiple docking modes."""
+    if "MODEL " not in text:
+        return text
+    lines: list[str] = []
+    in_model = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("MODEL "):
+            if in_model:
+                break
+            in_model = True
+            lines.append(line)
+            continue
+        lines.append(line)
+        if s == "ENDMDL":
+            break
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_run_receptor(run_dir: Path, receptor_path: Path | None = None) -> Path | None:
+    if receptor_path is not None and receptor_path.is_file():
+        return receptor_path
+    for base in (run_dir, run_dir.parent):
+        for name in ("receptor_protein.pdb", "original.pdb", "receptor.pdb", "receptor.pdbqt"):
+            p = base / name
+            if p.is_file():
+                return p
     for ext in ("*.pdb", "*.pdbqt"):
         matches = sorted(run_dir.glob(ext))
         if matches:
             return matches[0]
     return None
+
+
+def _parse_conf_txt(run_dir: Path, rows: list[dict[str, str]]) -> dict[str, Any]:
+    conf_path = run_dir / "conf.txt"
+    cfg: dict[str, str] = {}
+    if conf_path.is_file():
+        for line in conf_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip()
+
+    def _f(key: str) -> float | None:
+        try:
+            return float(cfg[key]) if key in cfg else None
+        except ValueError:
+            return None
+
+    cx, cy, cz = _f("center_x"), _f("center_y"), _f("center_z")
+    sx, sy, sz = _f("size_x"), _f("size_y"), _f("size_z")
+    box_center = [cx, cy, cz] if cx is not None and cy is not None and cz is not None else None
+    box_size = [sx, sy, sz] if sx is not None and sy is not None and sz is not None else None
+
+    motif_roles: dict[tuple[int, str], list[str]] = {}
+    motifs_raw = cfg.get("anchor_motifs", "")
+    for seg in motifs_raw.split(";"):
+        seg = seg.strip()
+        if "=" not in seg:
+            continue
+        m_name, spec = seg.split("=", 1)
+        for tok in re.finditer(r"([A-Z]{2,4})?\s*(\d+)(?::([A-Za-z0-9_]))?", spec):
+            resi = int(tok.group(2))
+            ch = tok.group(3) or "A"
+            motif_roles.setdefault((resi, ch), []).append(m_name.strip())
+
+    anchors: list[dict[str, Any]] = []
+    seen_anchors: set[tuple[int, str]] = set()
+    anchor_raw = cfg.get("anchor_typed") or cfg.get("anchor_residues") or ""
+    for tok in _RES_TOKEN_RE.finditer(anchor_raw):
+        resi = int(tok.group(2))
+        ch = tok.group(3) or "A"
+        key = (resi, ch)
+        if key in seen_anchors:
+            continue
+        seen_anchors.add(key)
+        roles = motif_roles.get(key, [])
+        res_name = tok.group(1) or ""
+        role_tag = f" ({'/'.join(roles)})" if roles else ""
+        anchors.append(
+            {
+                "resi": resi,
+                "chain": ch,
+                "label": f"{res_name}{resi}:{ch}{role_tag}",
+                "roles": roles,
+            }
+        )
+
+    if not anchors:
+        # Infer up to 6 key residues from top rows' matched motifs when conf.txt lacks anchors
+        for row in rows[:20]:
+            spec = row.get("PLIP_Matched_Motifs") or ""
+            for h in _parse_highlight_residues(spec):
+                ch = h["chain"] or "A"
+                key = (h["resi"], ch)
+                if key in seen_anchors:
+                    continue
+                seen_anchors.add(key)
+                anchors.append(
+                    {"resi": h["resi"], "chain": ch, "label": h["label"], "roles": []}
+                )
+                if len(anchors) >= 8:
+                    break
+            if len(anchors) >= 8:
+                break
+
+    return {
+        "box_center": box_center,
+        "box_size": box_size,
+        "ecr_profile": cfg.get("ecr_profile", ""),
+        "strain_solvent": cfg.get("strain_solvent", ""),
+        "strain_mode": cfg.get("strain_mode", ""),
+        "anchor_motifs": motifs_raw,
+        "anchors": anchors,
+    }
+
+
+def _load_funnel_summary(run_dir: Path) -> dict[str, str]:
+    p = run_dir / "funnel.csv"
+    if not p.is_file():
+        return {}
+    out: dict[str, str] = {}
+    with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.reader(fh)
+        for row in reader:
+            if len(row) >= 2 and row[0].strip() and row[0].strip().lower() not in ("stage", "step"):
+                out[row[0].strip()] = row[1].strip()
+    return out
+
+
+def _load_cofactors(run_dir: Path, rec_path: Path | None) -> list[dict[str, Any]]:
+    candidates = [run_dir / "receptor_cofactors.json", run_dir.parent / "receptor_cofactors.json"]
+    if rec_path is not None:
+        candidates.append(rec_path.parent / "receptor_cofactors.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+                if isinstance(data, dict):
+                    return data.get("critical_metals") or data.get("cofactors") or [data]
+            except (OSError, json.JSONDecodeError):
+                continue
+    return []
+
+
+def _load_cross_val_map(run_dir: Path, cross_val_csv: Path | None) -> dict[str, Any]:
+    path = cross_val_csv
+    if path is None:
+        for cand in (
+            run_dir / "cross_validation" / "cross_validation_matrix.csv",
+            run_dir.parent / "cross_validation" / "cross_validation_matrix.csv",
+        ):
+            if cand.is_file():
+                path = cand
+                break
+    if path is None or not path.is_file():
+        return {"secondary_label": "", "by_key": {}, "by_name": {}}
+
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = reader.fieldnames or []
+        aff_cols = [c for c in fieldnames if c.endswith(".affinity")]
+        sec_label = ""
+        if len(aff_cols) >= 2:
+            sec_label = aff_cols[1][: -len(".affinity")]
+        elif len(aff_cols) == 1:
+            sec_label = aff_cols[0][: -len(".affinity")]
+
+        by_key: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        for r in reader:
+            item: dict[str, Any] = {
+                "secondary_label": sec_label,
+                "secondary_affinity": (r.get(f"{sec_label}.affinity") or "").strip() if sec_label else "",
+                "secondary_cnn": (r.get(f"{sec_label}.cnn") or "").strip() if sec_label else "",
+                "secondary_anchor": (r.get(f"{sec_label}.anchor") or "").strip() if sec_label else "",
+                "secondary_hb": (r.get(f"{sec_label}.plip_anchor_hb") or "").strip() if sec_label else "",
+                "secondary_motif": (r.get(f"{sec_label}.motif") or "").strip() if sec_label else "",
+                "secondary_ecr_rank": (r.get(f"{sec_label}.ecr_rank") or "").strip() if sec_label else "",
+                "affinity_spread": (r.get("affinity_spread") or "").strip(),
+                "affinity_mean_cv": (r.get("affinity_mean") or "").strip(),
+                "consistent": (r.get("consistent") or "").strip(),
+                "bidentate_all_runs": (r.get("bidentate_all_runs") or "").strip(),
+                "bidentate_any_run": (r.get("bidentate_any_run") or "").strip(),
+            }
+            lk = (r.get("ligand_key") or "").strip()
+            nm = (r.get("name") or "").strip()
+            if lk:
+                by_key[lk] = item
+            if nm:
+                by_name[nm] = item
+    return {"secondary_label": sec_label, "by_key": by_key, "by_name": by_name}
+
+
+def _load_boltz_records(
+    boltz_csv: Path | None,
+) -> tuple[dict[str, dict[str, str]], list[str], list[dict[str, str]]]:
+    if boltz_csv is None or not boltz_csv.is_file():
+        return {}, [], []
+    by_id: dict[str, dict[str, str]] = {}
+    hit_ids: list[str] = []
+    controls: list[dict[str, str]] = []
+    with boltz_csv.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        for raw in csv.DictReader(fh):
+            r = {k: (v or "").strip() for k, v in raw.items() if k}
+            kind = (r.get("Kind") or "hit").lower()
+            lid = r.get("Ligand_ID") or r.get("ID") or ""
+            if kind == "control":
+                controls.append(r)
+            elif lid:
+                by_id[lid] = r
+                hit_ids.append(lid)
+    return by_id, hit_ids, controls
+
+
+def _extract_boltz_dict(r: dict[str, str]) -> dict[str, Any]:
+    ca_rmsd = ""
+    for k, v in r.items():
+        if k.startswith("Boltz_") and "CA_RMSD" in k and v:
+            ca_rmsd = v
+            break
+    return {
+        "bucket": r.get("Selection_Bucket", ""),
+        "log_ic50": r.get("Boltz_log_ic50", ""),
+        "binder_prob": r.get("Boltz_binder_prob", ""),
+        "ligand_iptm": r.get("Boltz_ligand_iptm", ""),
+        "confidence": r.get("Boltz_confidence", ""),
+        "complex_plddt": r.get("Boltz_complex_plddt", ""),
+        "ca_rmsd": ca_rmsd,
+        "centroid_dist": r.get("Boltz_vs_Dock_Centroid_A", ""),
+        "dock_rmsd": r.get("Boltz_vs_Dock_RMSD_A", ""),
+    }
+
+
+def _parse_pdb_ca_refs(rec_text: str) -> tuple[list[tuple[float, float, float]], dict[int, tuple[float, float, float]]]:
+    ca_list: list[tuple[float, float, float]] = []
+    ca_by_resi: dict[int, tuple[float, float, float]] = {}
+    for line in rec_text.splitlines():
+        if line.startswith("ATOM  ") and len(line) >= 54 and line[12:16].strip() == "CA":
+            try:
+                xyz = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+                ca_list.append(xyz)
+                resi = int(line[22:26].strip())
+                ca_by_resi.setdefault(resi, xyz)
+            except ValueError:
+                continue
+    return ca_list, ca_by_resi
+
+
+def _find_boltz_cif(boltz_dir: Path, lig_id: str) -> Path | None:
+    if not boltz_dir.is_dir() or not lig_id:
+        return None
+    clean_id = lig_id.removeprefix("CTRL_")
+    for cand_dir in sorted(boltz_dir.iterdir()):
+        if not cand_dir.is_dir():
+            continue
+        dn = cand_dir.name
+        if dn == lig_id or dn.endswith(f"_{lig_id}") or (clean_id and dn.endswith(f"_{clean_id}")):
+            cifs = sorted(cand_dir.glob("*_model_0.cif"))
+            if cifs:
+                return cifs[0]
+            any_cifs = sorted(cand_dir.glob("*.cif"))
+            if any_cifs:
+                return any_cifs[0]
+    return None
+
+
+def _extract_aligned_boltz_ligand_pdb(
+    boltz_dir: Path | None,
+    lig_id: str,
+    ref_ca_list: list[tuple[float, float, float]],
+    ref_ca_by_resi: dict[int, tuple[float, float, float]],
+) -> str:
+    if boltz_dir is None or not ref_ca_list:
+        return ""
+    cif_path = _find_boltz_cif(boltz_dir, lig_id)
+    if cif_path is None:
+        return ""
+    try:
+        import numpy as np
+    except ImportError:
+        return ""
+
+    try:
+        lines = cif_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+
+    cif_ca: list[tuple[int | None, tuple[float, float, float]]] = []
+    lig_atoms: list[tuple[str, str, tuple[float, float, float]]] = []
+    i = 0
+    n_lines = len(lines)
+    while i < n_lines:
+        if lines[i].strip() == "loop_":
+            i += 1
+            loop_cols: list[str] = []
+            while i < n_lines and lines[i].lstrip().startswith("_atom_site."):
+                loop_cols.append(lines[i].strip())
+                i += 1
+            if loop_cols:
+                cols = {name: idx for idx, name in enumerate(loop_cols)}
+                ch_idx = cols.get("_atom_site.auth_asym_id", cols.get("_atom_site.label_asym_id", 6))
+                at_idx = cols.get("_atom_site.label_atom_id", cols.get("_atom_site.auth_atom_id", 3))
+                el_idx = cols.get("_atom_site.type_symbol", 2)
+                seq_idx = cols.get("_atom_site.auth_seq_id", cols.get("_atom_site.label_seq_id"))
+                grp_idx = cols.get("_atom_site.group_PDB", 0)
+                comp_idx = cols.get("_atom_site.label_comp_id", cols.get("_atom_site.auth_comp_id", 5))
+                x_idx = cols.get("_atom_site.Cartn_x")
+                y_idx = cols.get("_atom_site.Cartn_y")
+                z_idx = cols.get("_atom_site.Cartn_z")
+                if x_idx is not None and y_idx is not None and z_idx is not None:
+                    while i < n_lines:
+                        ln = lines[i].strip()
+                        if not ln or ln.startswith("#") or ln == "loop_" or ln.startswith("_"):
+                            break
+                        parts = ln.split()
+                        if len(parts) >= len(loop_cols):
+                            chain = parts[ch_idx]
+                            atom_name = parts[at_idx].strip('"')
+                            elem = parts[el_idx].upper()
+                            grp = parts[grp_idx]
+                            comp = parts[comp_idx].strip('"')
+                            try:
+                                xyz = (float(parts[x_idx]), float(parts[y_idx]), float(parts[z_idx]))
+                            except ValueError:
+                                i += 1
+                                continue
+                            seq_num: int | None = None
+                            if seq_idx is not None:
+                                try:
+                                    seq_num = int(parts[seq_idx])
+                                except ValueError:
+                                    seq_num = None
+                            if chain == "A" and atom_name == "CA":
+                                cif_ca.append((seq_num, xyz))
+                            elif (chain == "L" or (grp == "HETATM" and comp not in ("HOH", "WAT", "MG", "ZN"))) and elem not in ("H", "D"):
+                                lig_atoms.append((atom_name[:4], elem[:2], xyz))
+                        i += 1
+                    continue
+        i += 1
+
+    if not cif_ca or not lig_atoms:
+        return ""
+
+    if len(cif_ca) == len(ref_ca_list):
+        p_arr = np.array([xyz for _, xyz in cif_ca], dtype=float)
+        q_arr = np.array(ref_ca_list, dtype=float)
+    else:
+        pairs_p: list[tuple[float, float, float]] = []
+        pairs_q: list[tuple[float, float, float]] = []
+        for seq_num, xyz in cif_ca:
+            if seq_num is not None and seq_num in ref_ca_by_resi:
+                pairs_p.append(xyz)
+                pairs_q.append(ref_ca_by_resi[seq_num])
+        if len(pairs_p) < 10:
+            return ""
+        p_arr = np.array(pairs_p, dtype=float)
+        q_arr = np.array(pairs_q, dtype=float)
+
+    c_p = p_arr.mean(axis=0)
+    c_q = q_arr.mean(axis=0)
+    h_mat = (p_arr - c_p).T @ (q_arr - c_q)
+    u_mat, _, vt_mat = np.linalg.svd(h_mat)
+    d_sign = np.sign(np.linalg.det(vt_mat.T @ u_mat.T))
+    rot = u_mat @ np.diag([1.0, 1.0, d_sign]) @ vt_mat
+
+    pdb_lines: list[str] = []
+    for serial, (aname, elem, xyz) in enumerate(lig_atoms, 1):
+        tx, ty, tz = ((np.array(xyz, dtype=float) - c_p) @ rot + c_q).tolist()
+        pdb_lines.append(
+            f"HETATM{serial:5d} {aname:<4s} LIG Z   1    {tx:8.3f}{ty:8.3f}{tz:8.3f}  1.00  0.00          {elem:>2s}"
+        )
+    pdb_lines.append("END")
+    return "\n".join(pdb_lines) + "\n"
+
+
+def _compute_hit_contacts(
+    rec_path: Path | None,
+    pose_path: Path | None,
+    work_dir: Path,
+) -> list[dict[str, Any]]:
+    if rec_path is None or pose_path is None:
+        return []
+    if rec_path.suffix.lower() != ".pdb" or pose_path.suffix.lower() != ".sdf":
+        return []
+    try:
+        pose_head = pose_path.read_text(encoding="utf-8", errors="replace")
+        if "M  END" not in pose_head and "V3000" not in pose_head:
+            return []
+        rec_head = rec_path.read_text(encoding="utf-8", errors="replace")
+        if "ATOM  " not in rec_head:
+            return []
+    except OSError:
+        return []
+
+    try:
+        from .interactions import analyze_pose_interactions_only
+
+        analysis = analyze_pose_interactions_only(rec_path, pose_path, work_dir, use_plip=True)
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in analysis.interactions:
+        out.append(
+            {
+                "type": item.type,
+                "residue": item.residue,
+                "distance": round(float(item.distance), 2) if item.distance is not None else None,
+                "angle": item.angle,
+                "detail": item.detail,
+                "p_coords": item.protein_coords,
+                "l_coords": item.ligand_coords,
+            }
+        )
+    return out
+
+
+#: Static assets of the offline viewer (HTML skeleton, CSS, JS). They are inlined at
+#: build time so the delivered page stays a single, fully offline file.
+_VIEWER_ASSET_DIR = Path(__file__).with_name("report_assets")
+_VIEWER_ASSET_FILES = ("viewer.html", "viewer.css", "viewer.js")
+
+
+def _read_viewer_asset(name: str) -> str:
+    """Read one viewer asset, preferring ``importlib.resources`` (installed package)."""
+    rel = f"report_assets/{name}"
+    try:
+        from importlib.resources import files
+
+        return files("dockstudio.analysis").joinpath(rel).read_text(encoding="utf-8")
+    except Exception:
+        path = _VIEWER_ASSET_DIR / name
+        if not path.is_file():
+            expected = ", ".join(str(_VIEWER_ASSET_DIR / n) for n in _VIEWER_ASSET_FILES)
+            raise FileNotFoundError(
+                "offline viewer assets are missing; expected files: " + expected
+            ) from None
+        return path.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def _viewer_template() -> str:
+    """Assemble the viewer template: skeleton with CSS and JS inlined.
+
+    A function rather than a module constant, so a missing asset fails loudly when a
+    report is built instead of breaking ``import``.
+    """
+    html = _read_viewer_asset("viewer.html")
+    css = _read_viewer_asset("viewer.css")
+    js = _read_viewer_asset("viewer.js")
+    for token in ("__VIEWER_CSS__", "__VIEWER_JS__"):
+        if html.count(token) != 1:
+            raise ValueError(f"viewer.html must contain exactly one {token}")
+    return html.replace("__VIEWER_CSS__", css, 1).replace("__VIEWER_JS__", js, 1)
+
+
+
+_MOL2D_W = 280
+_MOL2D_H = 200
+_MOL2D_TAG_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9]*)([^>]*?)(/?)>")
+_MOL2D_STYLE_ATTR_RE = re.compile(r"\s*style='([^']*)'")
+_MOL2D_CLASS_ATTR_RE = re.compile(r"\s*class='([^']*)'")
+
+
+class _Mol2DRenderer:
+    """Render 2D depictions as inline SVG with styles hoisted into shared classes.
+
+    RDKit repeats the same handful of inline ``style`` attributes on every atom and
+    bond. Hoisting them into one CSS block for the whole page removes ~45% of the
+    bytes, which matters because every depiction is inlined into a single offline
+    HTML file. Elements already carry a ``class`` attribute, so the hoisted class is
+    merged into it - a second ``class`` attribute would be ignored by the parser.
+    """
+
+    def __init__(self) -> None:
+        self.styles: list[str] = []
+        self._index: dict[str, str] = {}
+
+    def _class_for(self, style: str) -> str:
+        cls = self._index.get(style)
+        if cls is None:
+            cls = f"m{len(self.styles)}"
+            self._index[style] = cls
+            self.styles.append(style)
+        return cls
+
+    def _tag(self, match: re.Match[str]) -> str:
+        tag, attrs, slash = match.group(1), match.group(2), match.group(3)
+        style_match = _MOL2D_STYLE_ATTR_RE.search(attrs)
+        if not style_match:
+            return match.group(0)
+        cls = self._class_for(style_match.group(1))
+        attrs = _MOL2D_STYLE_ATTR_RE.sub("", attrs, count=1)
+        class_match = _MOL2D_CLASS_ATTR_RE.search(attrs)
+        if class_match:
+            merged = f"{class_match.group(1)} {cls}"
+            attrs = _MOL2D_CLASS_ATTR_RE.sub(f" class='{merged}'", attrs, count=1)
+        else:
+            attrs = f"{attrs} class='{cls}'"
+        return f"<{tag}{attrs}{slash}>"
+
+    def _markup(self, mol: Any) -> str:
+        from rdkit.Chem import Draw
+
+        drawer = Draw.rdMolDraw2D.MolDraw2DSVG(_MOL2D_W, _MOL2D_H)
+        opts = drawer.drawOptions()
+        opts.clearBackground = False
+        drawer.DrawMolecule(mol)
+        drawer.FinishDrawing()
+        raw = drawer.GetDrawingText()
+
+        body = _MOL2D_TAG_RE.sub(self._tag, raw)
+        body = re.sub(r"<\?xml[^>]*\?>", "", body)
+        body = re.sub(r"</?svg[^>]*>", "", body).strip()
+        return (
+            f'<svg class="mol2d-svg" xmlns="http://www.w3.org/2000/svg" '
+            f'viewBox="0 0 {_MOL2D_W} {_MOL2D_H}" preserveAspectRatio="xMidYMid meet" '
+            f'role="img" aria-label="2D structure">{body}</svg>'
+        )
+
+    def render(self, pose_text: str, pose_fmt: str, smiles: str) -> tuple[str, str]:
+        """Return ``(svg_markup, kind)``; kind is ``pose`` / ``smiles`` / ``none``."""
+        from rdkit import Chem
+
+        mol = None
+        kind = "none"
+        if pose_text:
+            try:
+                if pose_fmt == "sdf":
+                    mol = Chem.MolFromMolBlock(pose_text, sanitize=True, removeHs=True)
+                elif pose_fmt in ("pdb", "pdbqt"):
+                    mol = Chem.MolFromPDBBlock(pose_text, sanitize=True, removeHs=True)
+            except Exception:
+                mol = None
+            if mol is not None:
+                kind = "pose"
+        if mol is None and smiles:
+            try:
+                mol = Chem.MolFromSmiles(smiles)
+            except Exception:
+                mol = None
+            if mol is not None:
+                kind = "smiles"
+        if mol is None:
+            return "", "none"
+        try:
+            return self._markup(mol), kind
+        except Exception:
+            return "", "none"
+
+    def css(self) -> str:
+        # RDKit draws carbon in pure black, which disappears on the dark panel; the
+        # hoisted styles are the only place that needs remapping (the few stray red
+        # fills stay red, which reads fine on both themes).
+        return "".join(
+            f".mol2d .m{i}{{{style.replace('#000000', 'var(--mol2d-ink)')}}}"
+            for i, style in enumerate(self.styles)
+        )
 
 
 def build_offline_review_bundle(
@@ -469,9 +1027,15 @@ def build_offline_review_bundle(
     *,
     top_n: int = 20,
     cocrystal_path: Path | None = None,
+    receptor_path: Path | None = None,
+    cross_val_csv: Path | None = None,
+    boltz_csv: Path | None = None,
+    boltz_dir: Path | None = None,
+    compute_plip: bool = True,
     export_pse: bool = False,
+    with_2d: bool = True,
 ) -> dict[str, Any]:
-    """Generate a self-contained offline 3D viewer (``hit_viewer.html``) & PyMOL script (P3-16)."""
+    """Generate a self-contained dark-mode offline 3D workbench & PyMOL script (P3-16)."""
     root = Path(run_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"screening run directory not found: {root}")
@@ -496,24 +1060,49 @@ def build_offline_review_bundle(
         except ValueError:
             return (1, float(idx))
 
-    sorted_rows = [r for _, r in sorted(enumerate(rows, 1), key=_rank_key)][: max(1, int(top_n))]
+    all_sorted_rows = [r for _, r in sorted(enumerate(rows, 1), key=_rank_key)]
+    boltz_by_id, boltz_hit_ids, boltz_controls = _load_boltz_records(boltz_csv)
+    boltz_id_set = set(boltz_hit_ids)
 
-    rec_path = _resolve_run_receptor(root)
+    selected_rows = list(all_sorted_rows[: max(1, int(top_n))])
+    selected_ids = {(r.get("Ligand_ID") or r.get("ID") or "").strip() for r in selected_rows}
+    if boltz_id_set:
+        for r in all_sorted_rows:
+            lid = (r.get("Ligand_ID") or r.get("ID") or "").strip()
+            if lid and lid in boltz_id_set and lid not in selected_ids:
+                selected_rows.append(r)
+                selected_ids.add(lid)
+
+    rec_path = _resolve_run_receptor(root, receptor_path)
     rec_text = _inline_file(rec_path) if rec_path is not None else ""
     rec_fmt = "pdb" if rec_path is not None and rec_path.suffix.lower() == ".pdb" else "pdbqt"
+    ref_ca_list, ref_ca_by_resi = _parse_pdb_ca_refs(rec_text) if rec_text else ([], {})
 
     ref_path = cocrystal_path
     if ref_path is None:
-        for candidate in [root / "crystal_ligand.sdf", *sorted(root.glob("cocrystal_*.sdf"))]:
-            if candidate.is_file():
-                ref_path = candidate
+        for base in (root, root.parent):
+            for candidate in [base / "crystal_ligand.sdf", *sorted(base.glob("cocrystal_*.sdf"))]:
+                if candidate.is_file():
+                    ref_path = candidate
+                    break
+            if ref_path is not None:
                 break
     ref_text = _inline_file(ref_path) if ref_path is not None and ref_path.is_file() else ""
     ref_fmt = (
         ref_path.suffix.lstrip(".").lower() if ref_path is not None and ref_path.suffix else "sdf"
     )
 
+    conf_info = _parse_conf_txt(root, selected_rows)
+    funnel_info = _load_funnel_summary(root)
+    cofactor_info = _load_cofactors(root, rec_path)
+    cv_info = _load_cross_val_map(root, cross_val_csv)
+
     hits: list[dict[str, Any]] = []
+    controls_payload: list[dict[str, Any]] = []
+    plip_work_dir = target_dir / "_plip_tmp"
+    n_boltz_poses = 0
+    mol2d = _Mol2DRenderer() if with_2d else None
+    n_2d = 0
     pml_lines: list[str] = ["# DockStudio Top-Hits Inspection Script (P3-16)", "bg_color white"]
     if rec_path is not None:
         pml_lines += [
@@ -529,7 +1118,7 @@ def build_offline_review_bundle(
             "color orange, cocrystal",
         ]
 
-    for idx, row in enumerate(sorted_rows, 1):
+    for idx, row in enumerate(selected_rows, 1):
         lig_id = row.get("Ligand_ID") or row.get("ID") or row.get("id") or f"hit_{idx}"
         name = row.get("Ligand_Name") or row.get("Name") or row.get("name") or lig_id
         aff = row.get("Affinity_Mean_kcal_mol") or row.get("Affinity") or row.get("affinity") or ""
@@ -551,22 +1140,88 @@ def build_offline_review_bundle(
             if pose_file is not None and pose_file.suffix
             else "sdf"
         )
+        if pose_fmt == "pdbqt" and pose_text:
+            pose_text = _extract_model1_pdbqt(pose_text)
+
         highlights = _parse_highlight_residues(motifs)
+        contacts = (
+            _compute_hit_contacts(rec_path, pose_file, plip_work_dir / f"hit_{idx}")
+            if compute_plip
+            else []
+        )
+
+        inchikey = row.get("InChIKey") or ""
+        ik14 = inchikey[:14]
+        cv_item = cv_info["by_key"].get(ik14) or cv_info["by_name"].get(name) or {}
+
+        boltz_row = boltz_by_id.get(lig_id)
+        boltz_dict = _extract_boltz_dict(boltz_row) if boltz_row else {}
+        boltz_pose_pdb = (
+            _extract_aligned_boltz_ligand_pdb(boltz_dir, lig_id, ref_ca_list, ref_ca_by_resi)
+            if boltz_dir is not None
+            else ""
+        )
+        if boltz_pose_pdb:
+            n_boltz_poses += 1
+
+        svg2d, svg2d_kind = "", "none"
+        if mol2d is not None:
+            svg2d, svg2d_kind = mol2d.render(pose_text, pose_fmt, row.get("SMILES") or "")
+            if svg2d:
+                n_2d += 1
+
+        bidentate_raw = (row.get("PLIP_Bidentate_Hit") or "").strip().lower()
+        plip_bidentate = bidentate_raw in ("1", "true", "yes") or "hinge:2/2" in motifs
+        rep_raw = (row.get("Is_Cluster_Rep") or "").strip().lower()
+        is_cluster_rep = rep_raw in ("1", "true", "yes") if rep_raw else False
+
         hits.append(
             {
                 "index": idx - 1,
+                "key": f"hit_{lig_id}_{idx}",
+                "kind": "hit",
                 "rank": row.get("Rank") or str(idx),
                 "ligand_id": lig_id,
                 "name": name,
                 "affinity": aff,
+                "aff_std": row.get("Affinity_Std") or "",
+                "pose_rmsd": row.get("Pose_RMSD_Seed_A") or "",
+                "cnn_score": row.get("CNN_Score") or "",
+                "cnn_affinity": row.get("CNN_Affinity") or "",
                 "ecr": ecr,
+                "ecr_rank": row.get("ECR_Rank") or row.get("Rank") or str(idx),
+                "anchor_ratio": row.get("Anchor_Match_Ratio") or "",
+                "strain": row.get("Strain_Energy_kcal_mol") or "",
+                "strain_method": row.get("Strain_Method") or conf_info.get("strain_solvent", ""),
+                "le": row.get("LE") or "",
+                "lle": row.get("LLE") or "",
+                "sile": row.get("SILE") or "",
+                "cluster_id": row.get("Cluster_ID") or "",
+                "is_cluster_rep": is_cluster_rep,
+                "posebusters_ok": row.get("PoseBusters_OK") or "",
+                "geom_gate": row.get("Geometry_Defect_Gate") or "",
                 "pains_clean": pains_clean,
+                "alerts": row.get("Alerts") or "",
+                "inchikey": inchikey,
+                "smiles": row.get("SMILES") or "",
+                "plip_hbonds": row.get("PLIP_HBonds") or "",
                 "plip_hbond": plip_hb,
+                "plip_hydrophobic": row.get("PLIP_Hydrophobic") or "",
+                "plip_pi_salt": row.get("PLIP_Pi_SaltBridge") or "",
+                "plip_motif_score": row.get("PLIP_Motif_Score") or "",
+                "plip_bidentate": plip_bidentate,
                 "motifs": motifs,
                 "track": track,
+                "tcm_track": row.get("TCM_Track") or "",
                 "pose_text": pose_text,
                 "pose_fmt": pose_fmt,
+                "svg2d": svg2d,
+                "svg2d_kind": svg2d_kind,
+                "boltz_pose_pdb": boltz_pose_pdb,
                 "highlights": highlights,
+                "contacts": contacts,
+                "cross_val": cv_item,
+                "boltz": boltz_dict,
             }
         )
         if pose_file is not None:
@@ -576,6 +1231,54 @@ def build_offline_review_bundle(
                 f"show sticks, {safe_obj}",
             ]
 
+    if plip_work_dir.exists():
+        shutil.rmtree(plip_work_dir, ignore_errors=True)
+
+    for c_idx, crow in enumerate(boltz_controls, 1):
+        c_id = crow.get("Ligand_ID") or f"CTRL_{c_idx}"
+        c_name = crow.get("Ligand_Name") or c_id
+        c_boltz = _extract_boltz_dict(crow)
+        c_pdb = (
+            _extract_aligned_boltz_ligand_pdb(boltz_dir, c_id, ref_ca_list, ref_ca_by_resi)
+            if boltz_dir is not None
+            else ""
+        )
+        if c_pdb:
+            n_boltz_poses += 1
+        c_svg2d, c_svg2d_kind = "", "none"
+        if mol2d is not None:
+            c_svg2d, c_svg2d_kind = mol2d.render("", "", crow.get("SMILES") or "")
+            if c_svg2d:
+                n_2d += 1
+        c_entry = {
+            "index": len(hits),
+            "key": f"ctrl_{c_id}",
+            "kind": "control",
+            "rank": "CTRL",
+            "ligand_id": c_id,
+            "name": c_name,
+            "affinity": "",
+            "cnn_score": "",
+            "ecr": "",
+            "pains_clean": True,
+            "alerts": "",
+            "smiles": crow.get("SMILES") or "",
+            "motifs": "",
+            "plip_bidentate": False,
+            "is_cluster_rep": False,
+            "pose_text": "",
+            "pose_fmt": "pdb",
+            "svg2d": c_svg2d,
+            "svg2d_kind": c_svg2d_kind,
+            "boltz_pose_pdb": c_pdb,
+            "highlights": [],
+            "contacts": [],
+            "cross_val": {},
+            "boltz": c_boltz,
+        }
+        hits.append(c_entry)
+        controls_payload.append(c_entry)
+
     if hits:
         pml_lines.append("zoom")
 
@@ -584,141 +1287,38 @@ def build_offline_review_bundle(
 
     script_tag, inlined_js = _3dmol_script_tag(offline=True)
     html_path = target_dir / "hit_viewer.html"
-    hits_json = json.dumps(hits, ensure_ascii=False).replace("</", "<\\/")
-    html_doc = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>DockStudio 离线 Top-{len(hits)} 构象审阅工作台</title>
-{script_tag}
-<style>
-  body {{ font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; margin: 0; display: grid;
-          grid-template-columns: 440px 1fr; height: 100vh; color: #18181b; background: #f8fafc; }}
-  aside {{ overflow-y: auto; border-right: 1px solid #cbd5e1; padding: 14px; background: #ffffff; }}
-  main {{ position: relative; display: flex; flex-direction: column; }}
-  #viewport {{ flex: 1; width: 100%; position: relative; }}
-  .toolbar {{ display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 8px 12px;
-              background: #f1f5f9; border-bottom: 1px solid #cbd5e1; font-size: 13px; }}
-  table {{ width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }}
-  th, td {{ border-bottom: 1px solid #e2e8f0; padding: 6px 5px; text-align: left; cursor: pointer; }}
-  tr.active {{ background: #dbeafe; font-weight: 600; }}
-  tr.hidden-row {{ display: none; }}
-  .alert {{ display: none; padding: 12px; margin: 12px; border: 1px solid #d97706;
-            background: #fffbeb; color: #92400e; border-radius: 6px; }}
-  .badge {{ display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; }}
-  .badge-clean {{ background: #dcfce7; color: #166534; }}
-  .badge-warn {{ background: #fee2e2; color: #991b1b; }}
-</style>
-</head>
-<body>
-<aside>
-  <h2 style="margin:0 0 8px;font-size:16px;">Top-{len(hits)} 候选构象审阅（{_esc(root.name)}）</h2>
-  <label style="font-size:13px;"><input type="checkbox" id="painsFilter"> 仅看 PAINS-Clean</label>
-  <table id="hitsTable">
-    <thead><tr><th>#</th><th>化合物</th><th>Aff</th><th>ECR</th><th>PAINS</th><th>PLIP</th></tr></thead>
-    <tbody></tbody>
-  </table>
-</aside>
-<main>
-  <div class="toolbar">
-    <span id="statusText">准备就绪</span>
-    <label><input type="checkbox" id="showCocrystal" checked> 共晶对照</label>
-    <label><input type="checkbox" id="showPocket" checked> 口袋 / PLIP 锚点高亮</label>
-    <button type="button" id="btnZoom">聚焦当前构象</button>
-    <span style="margin-left:auto;color:#64748b;">PyMOL: inspect_top_hits.pml</span>
-  </div>
-  <div id="webglAlert" class="alert"></div>
-  <div id="viewport"></div>
-</main>
-<script type="text/plain" id="recData">{rec_text}</script>
-<script type="text/plain" id="cocrystalData">{ref_text}</script>
-<script type="application/json" id="hitsMeta">{hits_json}</script>
-<script>
-(function() {{
-  const webglErr = {_js_json(_WEBGL_TROUBLESHOOT_ZH)};
-  const recFmt = {_js_json(rec_fmt)};
-  const refFmt = {_js_json(ref_fmt)};
-  const hits = JSON.parse(document.getElementById("hitsMeta").textContent || "[]");
-  const tbody = document.querySelector("#hitsTable tbody");
-  let viewer = null, recModel = null, refModel = null, ligModel = null, activeIdx = 0;
+    n_hits_only = sum(1 for h in hits if h["kind"] != "control")
+    bundle_payload = {
+        "run_name": root.name,
+        "rec_fmt": rec_fmt,
+        "ref_fmt": ref_fmt,
+        "box_center": conf_info["box_center"],
+        "anchors": conf_info["anchors"],
+        "funnel": funnel_info,
+        "cofactors": cofactor_info,
+        "cross_val_label": cv_info["secondary_label"],
+        "hits": hits,
+        "controls": controls_payload,
+    }
+    bundle_json = json.dumps(bundle_payload, ensure_ascii=False).replace("</", "<\\/")
+    sub_parts = [f"离线 PLIP + 3Dmol 审阅工作台 · 主库 {n_hits_only} 个"]
+    if controls_payload:
+        sub_parts.append(f"对照 {len(controls_payload)} 个")
+    if inlined_js:
+        sub_parts.append("完全离线可用")
 
-  function renderTable() {{
-    const cleanOnly = document.getElementById("painsFilter").checked;
-    tbody.innerHTML = "";
-    hits.forEach((h, i) => {{
-      if (cleanOnly && !h.pains_clean) return;
-      const tr = document.createElement("tr");
-      if (i === activeIdx) tr.className = "active";
-      tr.innerHTML = `<td>${{h.rank}}</td><td>${{h.name}}</td><td>${{h.affinity}}</td><td>${{h.ecr}}</td>` +
-        `<td><span class="badge ${{h.pains_clean ? "badge-clean" : "badge-warn"}}">${{h.pains_clean ? "Clean" : "Alert"}}</span></td>` +
-        `<td>${{h.plip_hbond || "-"}} ${{h.motifs || ""}}</td>`;
-      tr.onclick = () => selectHit(i);
-      tbody.appendChild(tr);
-    }});
-  }}
-
-  function selectHit(idx) {{
-    activeIdx = idx;
-    renderTable();
-    if (!viewer || !hits[idx]) return;
-    const h = hits[idx];
-    if (ligModel) viewer.removeModel(ligModel);
-    ligModel = null;
-    if (h.pose_text) {{
-      ligModel = viewer.addModel(h.pose_text, h.pose_fmt || "sdf");
-      viewer.setStyle({{model: ligModel}}, {{stick: {{colorscheme: "greenCarbon", radius: 0.24}}}});
-    }}
-    updateStyles(h);
-    document.getElementById("statusText").textContent = `${{h.ligand_id}} | Aff=${{h.affinity}} | ${{h.motifs || "无 motif"}}`;
-    if (ligModel) viewer.zoomTo({{model: ligModel}}, 600);
-    viewer.render();
-  }}
-
-  function updateStyles(h) {{
-    if (!viewer) return;
-    if (recModel) {{
-      viewer.setStyle({{model: recModel}}, {{cartoon: {{color: "spectrum", opacity: 0.85}}}});
-      if (document.getElementById("showPocket").checked) {{
-        if (ligModel) {{
-          viewer.addStyle({{model: recModel, within: {{distance: 5.0, sel: {{model: ligModel}}}}}},
-                          {{stick: {{colorscheme: "amino", radius: 0.14}}}});
-        }}
-        (h.highlights || []).forEach(r => {{
-          const sel = r.chain ? {{model: recModel, resi: r.resi, chain: r.chain}} : {{model: recModel, resi: r.resi}};
-          viewer.addStyle(sel, {{stick: {{colorscheme: "magentaCarbon", radius: 0.2}}}});
-        }});
-      }}
-    }}
-    if (refModel) {{
-      const showRef = document.getElementById("showCocrystal").checked;
-      viewer.setStyle({{model: refModel}}, showRef ? {{stick: {{colorscheme: "orangeCarbon", radius: 0.18}}}} : {{}});
-    }}
-  }}
-
-  renderTable();
-  const canvas = document.createElement("canvas");
-  const gl = canvas.getContext("webgl2") || canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
-  if (!gl || typeof $3Dmol === "undefined") {{
-    const box = document.getElementById("webglAlert");
-    box.style.display = "block";
-    box.textContent = webglErr;
-    return;
-  }}
-  viewer = $3Dmol.createViewer("viewport", {{backgroundColor: "white"}});
-  const recText = document.getElementById("recData").textContent.trim();
-  if (recText) recModel = viewer.addModel(recText, recFmt);
-  const refText = document.getElementById("cocrystalData").textContent.trim();
-  if (refText) refModel = viewer.addModel(refText, refFmt);
-  document.getElementById("painsFilter").onchange = renderTable;
-  document.getElementById("showCocrystal").onchange = () => updateStyles(hits[activeIdx] || {{}});
-  document.getElementById("showPocket").onchange = () => updateStyles(hits[activeIdx] || {{}});
-  document.getElementById("btnZoom").onclick = () => ligModel ? viewer.zoomTo({{model: ligModel}}, 600) : viewer.zoomTo();
-  if (hits.length > 0) selectHit(0);
-}})();
-</script>
-</body>
-</html>
-"""
+    mol2d_css = mol2d.css() if mol2d is not None else ""
+    html_doc = (
+        _viewer_template().replace("__PAGE_TITLE__", _esc(f"DockStudio 离线 3D 审阅工作台 — {root.name}"))
+        .replace("__THREEDMOL_TAG__", script_tag)
+        .replace("__HEADER_TITLE__", _esc(f"{root.name} · 候选分子三维复核"))
+        .replace("__HEADER_SUB__", _esc(" · ".join(sub_parts)))
+        .replace("__REC_DATA__", rec_text.replace("</", "<\\/"))
+        .replace("__REF_DATA__", ref_text.replace("</", "<\\/"))
+        .replace("__BUNDLE_JSON__", bundle_json)
+        .replace("__WEBGL_ERR_JSON__", _js_json(_WEBGL_TROUBLESHOOT_ZH))
+        .replace("/*__MOL2D_CSS__*/", mol2d_css)
+    )
     html_path.write_text(html_doc, encoding="utf-8", newline="\n")
 
     pse_path: Path | None = None
@@ -751,7 +1351,11 @@ def build_offline_review_bundle(
         "out_dir": str(target_dir),
         "hit_viewer_html": str(html_path),
         "pymol_script": str(pml_path),
-        "n_hits": len(hits),
+        "n_hits": n_hits_only,
+        "n_controls": len(controls_payload),
+        "n_boltz_poses": n_boltz_poses,
+        "n_2d": n_2d,
+        "two_d_enabled": bool(with_2d),
         "inlined_3dmol": inlined_js,
         "has_cocrystal": bool(ref_text),
         "pse_path": str(pse_path) if pse_path is not None else None,

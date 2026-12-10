@@ -77,6 +77,7 @@ from scipy.optimize import linear_sum_assignment
 
 from ..logging import get_logger
 from ..models import PreparationError
+from ..seeds import generate_seed
 
 log = get_logger("prep.macrocycle")
 
@@ -545,7 +546,7 @@ def _template_with_reference_geometry(
                 return mapped
     try:
         embedded = Chem.AddHs(template)
-        if AllChem.EmbedMolecule(embedded, randomSeed=42) == 0:
+        if AllChem.EmbedMolecule(embedded, randomSeed=generate_seed()) == 0:
             return Chem.RemoveHs(embedded)
     except Exception:  # 降级兜底 - mapping will simply fail below
         pass

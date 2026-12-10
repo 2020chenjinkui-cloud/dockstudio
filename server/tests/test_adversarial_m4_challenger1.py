@@ -12,6 +12,7 @@ Adversarially challenges `dockstudio/cli/commands/screen.py` against:
 from __future__ import annotations
 
 import math
+import re
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -587,7 +588,8 @@ class TestAdditionalAdversarialCLIParameters:
         ])
         assert res.exit_code == 0
         conf_text = (out_dir / "conf.txt").read_text(encoding="utf-8")
-        assert "seed = 42" in conf_text
+        m = re.search(r"^seed = ([1-9]\d*)$", conf_text, re.MULTILINE)
+        assert m is not None and 1 <= int(m.group(1)) <= 2**31 - 1
 
     def test_extreme_negative_strain_threshold(
         self,

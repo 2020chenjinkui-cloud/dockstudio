@@ -9,7 +9,9 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .seeds import generate_seed, generate_seeds
 
 
 def _default_cpu() -> int:
@@ -30,12 +32,19 @@ class DockParams(BaseModel):
     num_modes: int = Field(default=9, ge=1, le=100)
     energy_range: float = Field(default=3.0, gt=0)
     cpu: int = Field(default_factory=_default_cpu, ge=1)
-    #: Deterministic docking seed.  Defaults to a fixed value because the
-    #: delivery contract (T1 数值可复现) FAILS when a run has no seed: vina's
-    #: default seed is randomised, so two "identical" runs disagree.  Pass
-    #: ``None`` explicitly to opt into a random search.
-    seed: int | None = 42
+    #: Docking seed. Defaults to a fresh 32-bit positive integer drawn from the
+    #: OS CSPRNG (``os_csprng:python.secrets``) so every run is recorded with an
+    #: explicit seed for /verify T1 replay, even when ``seed`` is omitted or
+    #: ``None`` (e.g. from Web UI blank input). Pass an explicit integer to replay.
+    seed: int | None = Field(default_factory=generate_seed)
     scoring: str = "vina"  # must be in engine manifest scoring_functions
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _default_csprng_seed(cls, value: int | None) -> int:
+        if value is None:
+            return generate_seed()
+        return value
 
     # --- Orthogonal rescoring / in-place refinement (GNINA --minimize / --score_only) ---
     # When `minimize` is True the engine must locally minimize the *supplied* pose
@@ -360,6 +369,9 @@ class Interaction(BaseModel):
     distance: float | None = None
     ligand_atom_ids: list[int] = Field(default_factory=list)
     detail: str = ""
+    protein_coords: list[float] | None = None
+    ligand_coords: list[float] | None = None
+    angle: float | None = None
 
 
 class PoseAnalysis(BaseModel):
@@ -948,7 +960,8 @@ class ScreeningConfig(BaseModel):
     #: confirmation pass.
     #: See :data:`TIER1_EXHAUSTIVENESS_DEFAULT` for the value and why.
     tier1_exhaustiveness: int = Field(default=TIER1_EXHAUSTIVENESS_DEFAULT, ge=1, le=64)
-    tier2_seeds: list[int] = Field(default_factory=lambda: [42, 1024, 2026])
+    tier1_seed: int = Field(default_factory=generate_seed)
+    tier2_seeds: list[int] = Field(default_factory=lambda: generate_seeds(3))
     tier2_keep_ratio: float = 0.02  # Tier 2 晋级比例
     tier2_max_candidates: int = 100  # Tier 2 最多保留数
     max_strain_kcal: float = 8.0  # 配体构象张力能上限

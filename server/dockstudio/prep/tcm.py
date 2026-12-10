@@ -13,6 +13,14 @@ from rdkit.Chem.MolStandardize import rdMolStandardize
 from rdkit.Chem.Scaffolds import MurckoScaffold
 
 try:
+    from ..seeds import generate_seed
+except ImportError:  # pragma: no cover - standalone fallback
+    import secrets
+
+    def generate_seed(min_value: int = 1, max_value: int = 2**31 - 1) -> int:
+        return secrets.randbelow(max_value - min_value + 1) + min_value
+
+try:
     from ..logging import get_logger
 
     log = get_logger("prep.tcm")
@@ -627,7 +635,7 @@ def deglycosylate_tcm_mol(
 def generate_conformers_and_min_energy(
     mol: Chem.Mol,
     num_confs: int = 10,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> tuple[Chem.Mol, float]:
     """Generates an ETKDGv3 conformer ensemble and calculates the MMFF94s global minimum energy.
 
@@ -649,7 +657,7 @@ def generate_conformers_and_min_energy(
     params = AllChem.ETKDGv3()
     params.useMacrocycleTorsions = True
     params.useSmallRingTorsions = True
-    params.randomSeed = seed
+    params.randomSeed = generate_seed() if seed is None else seed
 
     cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=num_confs, params=params))
     if not cids:

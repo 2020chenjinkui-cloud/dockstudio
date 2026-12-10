@@ -87,7 +87,7 @@ SCREEN_CLI_OPTIONS: tuple[tuple[str, str], ...] = (
     ("--plip-tier3-top-n", "参与 PLIP 分析的 Tier-3 候选数上限 (默认 100)"),
     ("--tier1-ratio", "Tier 1 快速粗筛晋级比例"),
     ("--tier2-ratio", "Tier 2 平衡精筛晋级比例"),
-    ("--seeds", 'Tier 2 多 seed 随机种子列表 ("42,1024,2026")'),
+    ("--seeds", 'Tier 2 多 seed 随机种子列表（留空默认由 OS CSPRNG 生成 3 个，可手填如 "42,1024,2026"）'),
     ("--strain-threshold", "内部构象张力能惩罚上限 (kcal/mol)"),
     ("--tier1-exhaustiveness", "Tier 1 快速粗筛搜索深度 (1-64, Uni-Dock <=4=fast 5..16=balance)"),
     ("--tier1-fast", "Tier 1 快速档 = exhaustiveness 4 (百万级库用)"),

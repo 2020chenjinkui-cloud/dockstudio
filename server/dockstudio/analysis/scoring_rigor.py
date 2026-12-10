@@ -30,6 +30,7 @@ from ..models import (
     STRAIN_SOLVENT_OBC2,
     parse_anchor_motifs,
 )
+from ..seeds import generate_seed
 
 try:
     from scipy.stats import rankdata
@@ -107,8 +108,8 @@ def compute_ligand_efficiencies(
 #: Number of ETKDGv3 conformers used to locate the global minimum when the
 #: caller does not supply a trustworthy ``global_min_energy`` baseline.
 _STRAIN_EMBED_NUM_CONFS = 10
-#: Deterministic embedding seed (contract Task Fix 3.1: ``randomSeed=42``).
-_STRAIN_EMBED_RANDOM_SEED = 42
+#: Default embedding seed (``None`` draws a fresh OS CSPRNG seed per call).
+_STRAIN_EMBED_RANDOM_SEED: int | None = None
 #: Unconstrained minimisation steps for each ensemble member / local relaxation.
 _STRAIN_MINIMIZE_MAX_ITS = 500
 
@@ -360,7 +361,9 @@ def _relaxed_energy(mol: Chem.Mol, use_mmff: bool, conf_id: int = -1) -> float |
     return energy if math.isfinite(energy) else None
 
 
-def _search_conformational_global_minimum(mol: Chem.Mol, use_mmff: bool) -> float | None:
+def _search_conformational_global_minimum(
+    mol: Chem.Mol, use_mmff: bool, seed: int | None = _STRAIN_EMBED_RANDOM_SEED
+) -> float | None:
     """ETKDGv3 conformer ensemble search for the global relaxed minimum.
 
     Contract (Task Fix 3.1): when no ``global_min_energy`` is supplied, relaxing
@@ -379,7 +382,7 @@ def _search_conformational_global_minimum(mol: Chem.Mol, use_mmff: bool) -> floa
             return None
         try:
             params = AllChem.ETKDGv3()
-            params.randomSeed = _STRAIN_EMBED_RANDOM_SEED
+            params.randomSeed = generate_seed() if seed is None else seed
             if use_random_coords:
                 # Fallback prescribed by the contract for rigid/unusual skeletons
                 params.useRandomCoords = True

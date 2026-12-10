@@ -322,7 +322,8 @@ const en: Record<I18nKey, string> = {
     'Scoring function used to evaluate poses. Default vina, the classic AutoDock Vina score; switch in the dropdown when the engine provides more.',
   'help.energyRange':
     'Energy range of reported poses (kcal/mol): only poses within this distance from the best pose are kept. Default 3.0.',
-  'help.seed': 'Random seed: leave empty for random; set a fixed integer for reproducible runs.',
+  'help.seed':
+    'Random seed: leave empty to auto-generate and record via OS CSPRNG on the server; set a fixed integer for reproducible runs.',
   'help.flexResidues':
     'Flexible residues whose side chains may move during docking. Format chain:resno (e.g. A:42), separated by spaces or commas, at most 10; leave empty for rigid docking.',
   'help.boxCenter':
