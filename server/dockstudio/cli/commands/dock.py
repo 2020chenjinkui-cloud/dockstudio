@@ -90,7 +90,7 @@ def _refresh_step_canvas(step: int, total_steps: int, step_title: str) -> None:
     if sys.stdout.isatty():
         sys.stdout.write("\033[2J\033[H")
         sys.stdout.flush()
-        console.print(make_header(version="2.0.5"))
+        console.print(make_header(version="2.1.0"))
         console.print(_render_wizard_header(step, total_steps, step_title))
         console.print()
 

@@ -87,4 +87,4 @@ def _optional_preload() -> None:
 
 _optional_preload()
 
-__version__ = "2.0.5"
+__version__ = "2.1.0"

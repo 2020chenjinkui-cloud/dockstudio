@@ -19,10 +19,14 @@ from .macrocycle import (
     write_pdbqt_for_mode,
 )
 from .tcm import (
+    _apply_physiological_ph,
+    _protonation_plan,
     desalt_and_filter,
     generate_conformers_and_min_energy,
+    generate_ring_conformers,
     scan_pains_and_tcm_alerts,
     standardize_tautomer_and_charge,
+    validate_physiological_ph,
 )
 
 log = get_logger("prep.ligand")
@@ -149,7 +153,7 @@ def _write_ligand(
     out_dir: Path,
     qc_profile: LigandQCProfile | None = None,
     min_energy_kcal: float | None = None,
-    derivative_type: Literal["original", "aglycone", "stereoisomer"] = "original",
+    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = "original",
     parent_id: str | None = None,
     ligand_id: str | None = None,
     identity: LigandIdentity | None = None,
@@ -248,6 +252,89 @@ def prepare_ligand_from_smiles(
         identity=identity,
         macrocycle_mode=macrocycle_mode,
     )
+
+
+def prepare_ring_conformer_ligands(
+    smiles: str,
+    name: str | None,
+    out_dir: Path,
+    *,
+    max_ring_confs: int = 3,
+    n_try: int = 30,
+    e_window: float = 3.0,
+    rmsd_cut: float = 0.3,
+    min_heavy: int = 3,
+    max_heavy: int = 120,
+    physiological_ph: float | None = None,
+    cocrystal_sdf: Path | None = None,
+    cocrystal_smiles: str | None = None,
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
+    seed: int | None = None,
+) -> list[PreparedLigand]:
+    """Prepare up to ``max_ring_confs`` distinct low-energy non-aromatic ring conformers.
+
+    Vina-family engines keep saturated/sugar rings rigid during docking; sampling
+    diverse low-energy ring puckers up front prevents missing the bioactive ring
+    conformation without introducing Meeko ``G0`` pseudo-atoms.
+    """
+    smiles = (smiles or "").strip()
+    if not smiles:
+        raise PreparationError("SMILES 字符串为空，请粘贴有效的 SMILES。")
+    if any(ch.isspace() for ch in smiles):
+        smiles = smiles.split()[0]
+    bad = [c for c in smiles if ord(c) > 127]
+    if bad:
+        raise PreparationError(f"SMILES 含非法字符 {bad[0]!r}（只接受 ASCII），请检查输入法。")
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise PreparationError(f"RDKit 无法解析 SMILES：{smiles[:60]!r}")
+
+    clean_mol = _prepare_core_mol(mol, min_heavy=min_heavy, max_heavy=max_heavy, source_label="")
+    ph_val = validate_physiological_ph(physiological_ph, allow_none=True)
+    protonation_changes: list[dict] = []
+    if ph_val is not None:
+        protonation_changes = _protonation_plan(clean_mol, ph_val)
+        clean_mol = _apply_physiological_ph(clean_mol, ph_val)
+
+    confs, rel_energies, _note = generate_ring_conformers(
+        clean_mol,
+        max_confs=max_ring_confs,
+        n_try=n_try,
+        e_window=e_window,
+        rmsd_cut=rmsd_cut,
+        seed=seed,
+    )
+    _, base_energy = generate_conformers_and_min_energy(clean_mol, seed=seed)
+    base_id = uuid.uuid4().hex[:8]
+    out_ligands: list[PreparedLigand] = []
+    for idx, (conf_mol, rel_e) in enumerate(zip(confs, rel_energies)):
+        qc_profile = scan_pains_and_tcm_alerts(Chem.RemoveHs(conf_mol))
+        dtype: Literal["original", "ring_conformer"] = "original" if idx == 0 else "ring_conformer"
+        pid = None if idx == 0 else base_id
+        lid = base_id if idx == 0 else f"{base_id}_rc{idx}"
+        qc_profile.derivative_type = dtype
+        qc_profile.parent_glycoside_id = pid
+        qc_profile.min_energy_kcal = round(float(base_energy) + float(rel_e), 4)
+        qc_profile.physiological_ph = ph_val
+        qc_profile.net_charge = int(Chem.GetFormalCharge(conf_mol))
+        qc_profile.protonation_changes = protonation_changes
+        identity = _check_identity(conf_mol, cocrystal_sdf, cocrystal_smiles) if idx == 0 else None
+        out_ligands.append(
+            _write_ligand(
+                conf_mol,
+                source="smiles",
+                name=name if idx == 0 or not name else f"{name}_rc{idx}",
+                out_dir=out_dir,
+                qc_profile=qc_profile,
+                min_energy_kcal=qc_profile.min_energy_kcal,
+                derivative_type=dtype,
+                parent_id=pid,
+                ligand_id=lid,
+                identity=identity,
+                macrocycle_mode=macrocycle_mode,
+            )
+        )
+    return out_ligands
 
 
 def prepare_ligand_from_file(

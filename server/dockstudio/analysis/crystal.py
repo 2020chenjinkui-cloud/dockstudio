@@ -30,6 +30,7 @@ superposition, not the atom matching.
 
 from __future__ import annotations
 
+import collections
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,6 +160,27 @@ class CrystalPoseRmsd:
         }
 
 
+def same_heavy_graph(a: Chem.Mol | None, b: Chem.Mol | None) -> bool:
+    """Verify exact heavy-atom count, element multiset, and bidirectional graph isomorphism.
+
+    Prevents a smaller substructure or mismatched molecule from producing an
+    artificially small (or ``0.0 Å``) RMSD via partial substructure matching.
+    """
+    if a is None or b is None:
+        return False
+    ha = _heavy_atom_graph(a)
+    hb = _heavy_atom_graph(b)
+    if ha.GetNumHeavyAtoms() != hb.GetNumHeavyAtoms():
+        return False
+    ca = collections.Counter(at.GetAtomicNum() for at in ha.GetAtoms() if at.GetAtomicNum() > 1)
+    cb = collections.Counter(at.GetAtomicNum() for at in hb.GetAtoms() if at.GetAtomicNum() > 1)
+    if ca != cb:
+        return False
+    sa = _strip_bond_types(ha)
+    sb = _strip_bond_types(hb)
+    return bool(sa.HasSubstructMatch(sb) and sb.HasSubstructMatch(sa))
+
+
 def crystal_pose_rmsd(crystal_sdf: Path, pose_sdf: Path) -> CrystalPoseRmsd:
     """Compute both heavy-atom RMSD flavours for one pose against the co-crystal.
 
@@ -167,6 +189,13 @@ def crystal_pose_rmsd(crystal_sdf: Path, pose_sdf: Path) -> CrystalPoseRmsd:
     reason is logged (科学降级必须留痕).
     """
     ref, probe = _load_pair(crystal_sdf, pose_sdf)
+    if not same_heavy_graph(ref, probe):
+        log.warning(
+            "crystal_pose_rmsd: heavy-atom graph mismatch between %s and %s; refusing RMSD",
+            crystal_sdf.name,
+            pose_sdf.name,
+        )
+        return CrystalPoseRmsd(inplace_rmsd=None, superposed_rmsd=None)
 
     inplace: float | None = None
     try:

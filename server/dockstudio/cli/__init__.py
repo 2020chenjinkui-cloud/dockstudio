@@ -131,7 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="DockStudio: 面向无头 Linux 服务器与 SSH 终端的分子对接智能体 (CLI Terminal Agent)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-v", "--version", action="version", version="%(prog)s 2.0.5")
+    parser.add_argument("-v", "--version", action="version", version="%(prog)s 2.1.0")
 
     sub = parser.add_subparsers(dest="command", help="子命令清单")
 

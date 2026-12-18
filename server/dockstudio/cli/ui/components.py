@@ -35,7 +35,7 @@ def get_terminal_width(default: int = 90) -> int:
         return default
 
 
-def make_header(version: str = "2.0.5", gpu_info: str | None = None) -> Panel:
+def make_header(version: str = "2.1.0", gpu_info: str | None = None) -> Panel:
     """Claude Code style top title banner."""
     title_text = Text()
     title_text.append(" DockStudio ", style="bold #D77757")

@@ -51,22 +51,20 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseBody: |
-            DockStudio 2.0：跨平台（Windows / macOS / Linux）分子对接平台，简易五步向导 + 高级批量筛选双模式。
+            DockStudio 2.1.0：跨平台分子对接、虚拟筛选与 MD 质控桥接平台。
 
-            **核心能力**
-            - AutoDock Vina 一键内置；smina 引擎；gnina / Uni-Dock GPU 引擎（Linux + NVIDIA）可插拔
-            - 五步向导 + 内置一键示例（PDB:1HSG）：受体/配体准备、口袋预测、对接、结果分析
-            - 批量虚拟筛选（队列/取消/排行/CSV）、柔性残基、等效命令行复现
-            - PLIP 相互作用 / 2D 示意图 / PoseBusters 质检 / 共晶 RMSD 对照 / 截图导出
-            - Boltz-2 AI 亲和性复核（需自备 boltz 安装）
+            **2.1.0 核心新增与升级**
+            - **HTVS 三级漏斗与 TCM 双轨**：支持 Vina / Smina / Uni-Dock GPU / GNINA CNN，糖苷自动水解衍生活性苷元与大环刚/柔分流，SILE/LE/LLE + 构象张力能（MMFF94s/OBC2）+ 多种子收敛 + OOD 感知 ECR 共识排序
+            - **质控与算法加固**：
+              - `PoseBusters` 严格真布尔校验（拒绝 `NaN`/字符串布尔值/缺失规则静默通过）
+              - RMSD 双向重原子图同构校验（`same_heavy_graph`）与最大两两 RMSD + 独立去重随机种子收敛判定
+              - 配体生理 pH 质子化邻位二胺抑制与 InChIKey 骨架/立体不变性守卫、非芳香环低能多构象采样、9 类共价弹头与 >=4 肽键多肽警示
+              - 同源结合位点序列比对 + Kabsch 叠合自动转移（`transfer_site_from_reference`）与 A/B/C/D 声明式可信度分层（`evaluate_docking_tier`）
+              - 受体口袋级 `SEQADV` 突变、`REMARK 465`/主链断点与 AlphaFold pLDDT 体检；PLIP 相对共晶/阳性对照残基与类型化 Tanimoto 重合度
+              - MD 导出受体前置物理门禁（`check_receptor_for_md`）+ 零依赖 Chodera (JCTC 2016) 自动平衡点/统计效率/有效样本数分析与多重复 95% CI
+            - **离线审阅与交付验收**：自包含 3Dmol 离线审阅报告（`dockstudio report --offline-viewer`）、跨晶体一致性矩阵（`cross-validate`）、`doctor` 环境诊断与 `verify` T1–T6 验收
 
-            **2.0 新增：可溯源与用户体验**
-            - 全程溯源：事件流 JSONL、audit.zip 审计包、`dockstudio audit` CLI、rdkit/meeko/openbabel 版本环境指纹、输入文件 SHA256
-            - 一键示例项目、后端启动等待页、截图与共晶参考、首屏包体 835KB→96KB
-            - 输入规范指引卡（RCSB/PubChem/ZINC 来源向导）+ SMILES 即查 + 演示分子库（10 个真实药物）
-            - 中英双语界面、依赖上界锁定（rdkit<2026.4）保证跨环境可复现
-
-            **自检**：后端 112 测试 + 前端 97 测试 + 10 靶点金标准回归；安装包在 Windows NSIS（静默安装实测）/ Linux DEB 与 AppImage（真机实测）通过。
+            **验证实测**：核心质控回归 259 passed（含真实 Vina v1.2.7 / PoseBusters / PLIP），MKK4 `8YP5`/`3ALN` 正式数据集 CLI 全流程与真实 20 ns MD 轨迹实测通过。
 
   # Windows / macOS 仍需 GitHub-hosted runner（依赖账户 Actions 额度）
   desktop-installers:

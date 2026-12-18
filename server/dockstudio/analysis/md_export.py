@@ -20,7 +20,9 @@ finding in the manifest and still writes nothing for a *failed* ligand.
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,10 +32,166 @@ from rdkit import Chem
 from ..logging import get_logger
 from ..models import DockingError
 from .export import POSECHECK_GATE_ERROR, POSECHECK_GATE_WARN, gate_pose_bond_lengths
+from .receptor_profile import METAL_ELEMENTS
 
 log = get_logger("analysis.md_export")
 
 _AA_RECORDS = ("ATOM  ",)
+_OPENFF_ELEMENTS: frozenset[str] = frozenset({"H", "C", "N", "O", "S", "P", "F", "Cl", "Br", "I"})
+_MD_COFACTORS: frozenset[str] = frozenset(
+    {
+        "HEM",
+        "HEC",
+        "HEA",
+        "HEB",
+        "COH",
+        "FAD",
+        "FMN",
+        "NAD",
+        "NAP",
+        "NDP",
+        "NAI",
+        "SF4",
+        "FES",
+        "H4B",
+        "MTE",
+        "MOS",
+        "MOM",
+        "DYI",
+        "MCN",
+        "MGD",
+        "PCD",
+    }
+)
+_MEMBRANE_KEYWORDS: tuple[str, ...] = (
+    "TRANSMEMBRANE",
+    "MEMBRANE",
+    "GPCR",
+    "ION CHANNEL",
+    "TRANSPORTER",
+    "LIPID BILAYER",
+)
+
+
+def check_receptor_for_md(
+    pdb_path: Path,
+    *,
+    chain: str | None = None,
+    max_internal_gap: int = 12,
+    membrane_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Pre-MD physical prerequisite audit for a receptor PDB.
+
+    Detects cofactors/metals lacking standard Amber protein parameters,
+    transmembrane protein annotations requiring a lipid bilayer, overly long
+    internal missing loops (> ``max_internal_gap``), and unrecorded backbone
+    breaks (C->N distance > 2.2 Å without REMARK 465).
+    """
+    path = Path(pdb_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"receptor PDB not found: {path}")
+    wanted = chain.strip().upper() if chain else None
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    meta_text: list[str] = []
+    missing_465: dict[str, set[int]] = {}
+    cofactors: set[str] = set()
+    metals: set[str] = set()
+    backbone: dict[tuple[str, int], dict[str, tuple[float, float, float]]] = {}
+
+    for line in lines:
+        if line.startswith("ENDMDL"):
+            break
+        if line.startswith(("HEADER", "TITLE", "COMPND", "KEYWDS")):
+            meta_text.append(line[6:].upper())
+        elif line.startswith("REMARK 465"):
+            body = line[10:].strip()
+            if body and not body.startswith(("MISSING", "M RES", "THE FOLLOWING", "MODEL")):
+                parts = body.split()
+                idx_off = 1 if len(parts) >= 4 and parts[0].isdigit() else 0
+                if idx_off + 2 < len(parts):
+                    ch = parts[idx_off + 1].strip().upper() or "_"
+                    if wanted is None or ch == wanted:
+                        try:
+                            rnum = int(parts[idx_off + 2].rstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+                            missing_465.setdefault(ch, set()).add(rnum)
+                        except ValueError:
+                            pass
+        elif line.startswith("ATOM  ") and len(line) >= 54:
+            ch = line[21:22].strip().upper() or "_"
+            if wanted is not None and ch != wanted:
+                continue
+            alt = line[16:17]
+            if alt not in (" ", "A", ""):
+                continue
+            aname = line[12:16].strip().upper()
+            if aname not in ("C", "N"):
+                continue
+            try:
+                rnum = int(line[22:26])
+                xyz = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+            except ValueError:
+                continue
+            backbone.setdefault((ch, rnum), {})[aname] = xyz
+        elif line.startswith("HETATM") and len(line) >= 27:
+            ch = line[21:22].strip().upper() or "_"
+            if wanted is not None and ch != wanted:
+                continue
+            resname = line[17:20].strip().upper()
+            el = line[76:78].strip().upper() if len(line) >= 78 else ""
+            if resname in _MD_COFACTORS:
+                cofactors.add(f"{resname}:{ch}")
+            elif resname in METAL_ELEMENTS or (el in METAL_ELEMENTS and resname == el):
+                metals.add(f"{resname}:{ch}")
+
+    by_chain: dict[str, list[int]] = {}
+    for ch, rn in sorted(backbone):
+        by_chain.setdefault(ch, []).append(rn)
+
+    long_gaps: list[dict[str, Any]] = []
+    unrecorded_breaks: list[dict[str, Any]] = []
+    for ch, rnums in by_chain.items():
+        for prev_r, next_r in itertools.pairwise(rnums):
+            gap_len = next_r - prev_r - 1
+            c_xyz = backbone[(ch, prev_r)].get("C")
+            n_xyz = backbone[(ch, next_r)].get("N")
+            cn_dist = math.dist(c_xyz, n_xyz) if (c_xyz is not None and n_xyz is not None) else None
+            has_465 = any(m in missing_465.get(ch, set()) for m in range(prev_r + 1, next_r))
+            if gap_len > max_internal_gap:
+                long_gaps.append({"chain": ch, "after": prev_r, "next": next_r, "missing_residues": gap_len})
+            elif cn_dist is not None and cn_dist > 2.2 and not has_465:
+                unrecorded_breaks.append(
+                    {"chain": ch, "after": prev_r, "next": next_r, "cn_dist_A": round(cn_dist, 2)}
+                )
+
+    joined_meta = " ".join(meta_text)
+    membrane_suspected = any(kw in joined_meta for kw in _MEMBRANE_KEYWORDS)
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+    if cofactors:
+        blockers.append(f"含标准蛋白力场未覆盖辅基: {', '.join(sorted(cofactors))}")
+    if metals:
+        blockers.append(f"含金属离子需显式配位/参数处理: {', '.join(sorted(metals))}")
+    if membrane_suspected and not membrane_confirmed:
+        blockers.append("检测到跨膜/膜蛋白关键词，纯水盒子模拟缺乏脂双层物理环境")
+    if long_gaps:
+        g_txt = ", ".join(f"{g['chain']}:{g['after']}-{g['next']}({g['missing_residues']}aa)" for g in long_gaps[:5])
+        blockers.append(f"存在过长内部缺失环 (>{max_internal_gap} 个残基): {g_txt}")
+    if unrecorded_breaks:
+        b_txt = ", ".join(f"{b['chain']}:{b['after']}-{b['next']}({b['cn_dist_A']}Å)" for b in unrecorded_breaks[:5])
+        warnings.append(f"检测到无 REMARK 465 记录的主链几何断裂: {b_txt}")
+
+    return {
+        "ready": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "cofactors": sorted(cofactors),
+        "metals": sorted(metals),
+        "long_gaps": long_gaps,
+        "unrecorded_breaks": unrecorded_breaks,
+        "membrane_suspected": membrane_suspected,
+    }
 
 
 def build_residue_mapping(pdb_path: Path, chain: str | None = None) -> dict[str, Any]:
@@ -142,6 +300,13 @@ def check_ligand_for_md(
         problems.append("缺少显式氢（MD 输入必须加氢）")
     if len(Chem.GetMolFrags(mol)) > 1:
         problems.append(f"含 {len(Chem.GetMolFrags(mol))} 个不连通片段（缺环/断键）")
+    bad_elems = sorted(
+        {a.GetSymbol() for a in mol.GetAtoms()} - _OPENFF_ELEMENTS
+    )
+    if bad_elems:
+        problems.append(
+            f"含 OpenFF Sage 力场未覆盖元素 ({', '.join(bad_elems)})，禁止直接导出 MD"
+        )
     if problems:
         return mol, problems
     alerts = gate_pose_bond_lengths(path, gate=gate, label=path.name)
@@ -182,6 +347,8 @@ def export_md_bundle(
     startframe: int = 1,
     endframe: int = 101,
     interval: int = 1,
+    strict_receptor_gate: bool = False,
+    membrane_confirmed: bool = False,
 ) -> dict[str, Any]:
     """Write ``residue_mapping.json`` + gated ligand SDFs + script templates.
 
@@ -192,6 +359,13 @@ def export_md_bundle(
     gate_norm = (
         POSECHECK_GATE_WARN if str(gate).lower() == POSECHECK_GATE_WARN else POSECHECK_GATE_ERROR
     )
+    readiness = check_receptor_for_md(
+        receptor_pdb, chain=chain, membrane_confirmed=membrane_confirmed
+    )
+    if strict_receptor_gate and not readiness["ready"]:
+        raise DockingError(
+            "MD 受体前置检查未通过: " + "; ".join(readiness["blockers"])
+        )
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -231,6 +405,7 @@ def export_md_bundle(
         "receptor": Path(receptor_pdb).name,
         "chain": chain,
         "gate": gate_norm,
+        "receptor_md_readiness": readiness,
         "n_residues": mapping["n_residues"],
         "residue_offset": mapping["offset"],
         "n_numbering_gaps": mapping["n_numbering_gaps"],

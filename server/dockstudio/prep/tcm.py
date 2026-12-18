@@ -6,7 +6,7 @@ import math
 from typing import Any, Literal
 
 from rdkit import Chem
-from rdkit.Chem import QED, AllChem, Descriptors
+from rdkit.Chem import QED, AllChem, Descriptors, rdMolAlign
 from rdkit.Chem.EnumerateStereoisomers import EnumerateStereoisomers, StereoEnumerationOptions
 from rdkit.Chem.FilterCatalog import FilterCatalog, FilterCatalogParams
 from rdkit.Chem.MolStandardize import rdMolStandardize
@@ -705,6 +705,43 @@ def generate_conformers_and_min_energy(
     return best_mol, float(best_energy)
 
 
+_COVALENT_WARHEAD_SMARTS: tuple[tuple[str, str, bool], ...] = (
+    ("[CX3]=[CX3][CX3](=O)[NX3]", "丙烯酰胺（迈克尔受体）", True),
+    ("ClCC(=O)[NX3]", "氯乙酰胺", True),
+    ("C1OC1", "环氧", True),
+    ("C1NC1", "氮丙啶", True),
+    ("[BX3]([OX2])[OX2]", "硼酸", True),
+    ("S(=O)(=O)F", "磺酰氟", True),
+    ("[CX3]=[CX3]S(=O)(=O)", "乙烯砜", True),
+    ("[CX3]=[CX3][CX3](=O)[#6]", "α,β-不饱和酮", False),
+    ("[CX3H1](=O)[#6]", "醛基", False),
+)
+_COVALENT_WARHEAD_PATS: tuple[tuple[Chem.Mol, str, bool], ...] = tuple(
+    (Chem.MolFromSmarts(sma), label, strong)
+    for sma, label, strong in _COVALENT_WARHEAD_SMARTS
+    if Chem.MolFromSmarts(sma) is not None
+)
+_PAT_PEPTIDE_BACKBONE = Chem.MolFromSmarts(
+    "[NX3][CX4][CX3](=O)[NX3][CX4][CX3](=O)[NX3][CX4][CX3](=O)[NX3][CX4][CX3](=O)"
+)
+
+
+def scan_covalent_and_peptide_alerts(mol: Chem.Mol) -> tuple[list[str], bool]:
+    """Detect reactive covalent warheads (9 SMARTS) and >=4-peptide-bond oligomers."""
+    if mol is None:
+        return [], False
+    warheads: list[str] = []
+    for pat, label, strong in _COVALENT_WARHEAD_PATS:
+        if mol.HasSubstructMatch(pat):
+            tag = f"{label}[强共价]" if strong else label
+            if tag not in warheads:
+                warheads.append(tag)
+    is_peptide = bool(
+        _PAT_PEPTIDE_BACKBONE is not None and mol.HasSubstructMatch(_PAT_PEPTIDE_BACKBONE)
+    )
+    return warheads, is_peptide
+
+
 def scan_pains_and_tcm_alerts(mol: Chem.Mol) -> LigandQCProfile:
     """Scans FilterCatalog (PAINS_A/B/C, Brenk) and 4 TCM false-positive warning alerts.
 
@@ -743,6 +780,8 @@ def scan_pains_and_tcm_alerts(mol: Chem.Mol) -> LigandQCProfile:
     scaffold = Chem.MolToSmiles(MurckoScaffold.GetScaffoldForMol(mol))
     inchikey = Chem.MolToInchiKey(mol)
 
+    covalent_warheads, is_peptide = scan_covalent_and_peptide_alerts(mol)
+
     return LigandQCProfile(
         heavy_atoms=mol.GetNumHeavyAtoms(),
         mw=round(Descriptors.MolWt(mol), 3),
@@ -761,6 +800,8 @@ def scan_pains_and_tcm_alerts(mol: Chem.Mol) -> LigandQCProfile:
         brenk_names=brenk_names,
         tcm_warnings=tcm_warnings,
         tcm_alerts=tcm_warnings,
+        covalent_warheads=covalent_warheads,
+        is_peptide=is_peptide,
     )
 
 
@@ -841,6 +882,48 @@ def _ph_error(message: str) -> Exception:
         return ValueError(message)
 
 
+def _amine_basicity_score(mol: Chem.Mol, idx: int) -> int:
+    """Heuristic local basicity ranking for choosing one site in vicinal diamines."""
+    atom = mol.GetAtomWithIdx(idx)
+    score = 0
+    for nb in atom.GetNeighbors():
+        if nb.GetAtomicNum() != 6:
+            score -= 3
+            continue
+        score += 1
+        for nb2 in nb.GetNeighbors():
+            if nb2.GetIdx() == idx:
+                continue
+            if nb2.GetIsAromatic():
+                score -= 1
+            for bond in nb2.GetBonds():
+                if bond.GetBondType() == Chem.BondType.DOUBLE and bond.GetOtherAtom(nb2).GetAtomicNum() == 8:
+                    score -= 2
+    return score
+
+
+def _filter_vicinal_diamines(
+    mol: Chem.Mol, ammonium_entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Suppress over-protonation of vicinal / 1,3-diamines (topological distance <= 3)."""
+    if len(ammonium_entries) < 2:
+        return ammonium_entries
+    dm = Chem.GetDistanceMatrix(mol)
+    dropped: set[int] = set()
+    indices = [int(entry["atoms"][0]) for entry in ammonium_entries]
+    for i in range(len(indices)):
+        for j in range(i + 1, len(indices)):
+            a, b = indices[i], indices[j]
+            if a in dropped or b in dropped or dm[a][b] > 3:
+                continue
+            sa = _amine_basicity_score(mol, a)
+            sb = _amine_basicity_score(mol, b)
+            dropped.add(b if sa >= sb else a)
+    if not dropped:
+        return ammonium_entries
+    return [entry for entry in ammonium_entries if int(entry["atoms"][0]) not in dropped]
+
+
 def _protonation_plan(mol: Chem.Mol, ph: float) -> list[dict[str, Any]]:
     """Describe the pH-driven changes for ``mol`` without modifying it.
 
@@ -886,13 +969,14 @@ def _protonation_plan(mol: Chem.Mol, ph: float) -> list[dict[str, Any]]:
                 }
             )
 
-    # 2. Aliphatic amines -> ammonium (protonate) below pKa.
+    # 2. Aliphatic amines -> ammonium (protonate) below pKa, with vicinal diamine guard.
     if _band(_PKA_ALIPHATIC_AMINE) == "reverse":
+        ammonium_entries: list[dict[str, Any]] = []
         for match in mol.GetSubstructMatches(_PAT_ALIPHATIC_BASE):
             nitrogen = mol.GetAtomWithIdx(match[0])
             if nitrogen.GetFormalCharge() != 0:
                 continue
-            plan.append(
+            ammonium_entries.append(
                 {
                     "kind": "ammonium",
                     "atoms": [int(match[0])],
@@ -902,6 +986,7 @@ def _protonation_plan(mol: Chem.Mol, ph: float) -> list[dict[str, Any]]:
                     "smiles": _group_smiles(mol, match),
                 }
             )
+        plan.extend(_filter_vicinal_diamines(mol, ammonium_entries))
 
     # 3. Pyridine-like aromatic N -> pyridinium (protonate) below pKa.
     if _band(_PKA_PYRIDINE) == "reverse":
@@ -985,6 +1070,20 @@ def _apply_physiological_ph(mol: Chem.Mol, ph: float) -> Chem.Mol:
                 nitrogen.SetNoImplicit(True)
         corrected = editable.GetMol()
         Chem.SanitizeMol(corrected)
+        # Invariant guard: protonation may only change ionisation state, never
+        # alter the connectivity or stereochemistry layer (InChIKey blocks 1-2).
+        try:
+            k_before = Chem.MolToInchiKey(mol).split("-")
+            k_after = Chem.MolToInchiKey(corrected).split("-")
+            if len(k_before) >= 2 and len(k_after) >= 2 and k_before[:2] != k_after[:2]:
+                log.warning(
+                    "physiological pH correction changed connectivity/stereochemistry (%s -> %s); reverting",
+                    "-".join(k_before[:2]),
+                    "-".join(k_after[:2]),
+                )
+                return mol
+        except Exception:  # pragma: no cover - defensive InChI fallback
+            pass
         return corrected
     except Exception as exc:  # pragma: no cover - defensive
         log.debug("physiological pH correction skipped: %s", exc)
@@ -1098,3 +1197,106 @@ def enumerate_stereoisomers_tcm(
         log.warning("stereoisomer enumeration failed: %s", exc)
         return [mol], True
     return (isomers or [mol]), True
+
+
+def generate_ring_conformers(
+    mol: Chem.Mol,
+    *,
+    max_confs: int = 3,
+    n_try: int = 30,
+    e_window: float = 3.0,
+    rmsd_cut: float = 0.3,
+    seed: int | None = None,
+) -> tuple[list[Chem.Mol], list[float], str]:
+    """Sample distinct low-energy non-aromatic ring conformers for rigid-ring docking engines.
+
+    Vina-family engines sample acyclic torsions during docking but keep rings rigid.
+    For molecules carrying >=5-membered non-aromatic rings (sugars, terpenes,
+    saturated heterocycles), this generates ``n_try`` ETKDGv3 conformers, optimizes
+    with MMFF94s (UFF fallback), and selects up to ``max_confs`` conformers within
+    ``e_window`` kcal/mol whose non-aromatic ring heavy-atom RMSDs exceed ``rmsd_cut``.
+    Returns ``(conformer_mols, rel_energies_kcal, note)``.
+    """
+    if mol is None:
+        raise ValueError("mol cannot be None")
+    work = Chem.AddHs(Chem.Mol(mol))
+    ri = work.GetRingInfo()
+    ring_atoms = sorted(
+        {
+            idx
+            for ring in ri.AtomRings()
+            if len(ring) >= 5 and not all(work.GetAtomWithIdx(j).GetIsAromatic() for j in ring)
+            for idx in ring
+            if work.GetAtomWithIdx(idx).GetAtomicNum() > 1
+        }
+    )
+    if not ring_atoms or max_confs <= 1:
+        best_mol, _ = generate_conformers_and_min_energy(mol, seed=seed)
+        return [best_mol], [0.0], ""
+
+    params = AllChem.ETKDGv3()
+    params.useMacrocycleTorsions = True
+    params.useSmallRingTorsions = True
+    params.pruneRmsThresh = 0.1
+    params.randomSeed = generate_seed() if seed is None else int(seed)
+
+    cids = list(AllChem.EmbedMultipleConfs(work, numConfs=max(2, int(n_try)), params=params))
+    if not cids:
+        params.useRandomCoords = True
+        params.maxIterations = 50
+        cids = list(AllChem.EmbedMultipleConfs(work, numConfs=min(4, max(2, int(n_try))), params=params))
+    if not cids:
+        best_mol, _ = generate_conformers_and_min_energy(mol, seed=seed)
+        return [best_mol], [0.0], ""
+
+    if AllChem.MMFFHasAllMoleculeParams(work):
+        res = AllChem.MMFFOptimizeMoleculeConfs(work, numThreads=1, maxIters=1000, mmffVariant="MMFF94s")
+    else:
+        res = AllChem.UFFOptimizeMoleculeConfs(work, numThreads=1, maxIters=1000)
+
+    valid_pairs = [(cid, float(e)) for cid, (_conv, e) in zip(cids, res) if math.isfinite(e)]
+    if not valid_pairs:
+        best_mol, _ = generate_conformers_and_min_energy(mol, seed=seed)
+        return [best_mol], [0.0], ""
+
+    valid_pairs.sort(key=lambda item: item[1])
+    e_min = valid_pairs[0][1]
+    picked_cids: list[int] = []
+    rel_energies: list[float] = []
+    atom_map = [(idx, idx) for idx in ring_atoms]
+
+    for cid, energy in valid_pairs:
+        rel_e = energy - e_min
+        if rel_e > e_window:
+            break
+        distinct = True
+        for prev_cid in picked_cids:
+            ring_rmsd = rdMolAlign.AlignMol(
+                Chem.Mol(work), work, prbCid=cid, refCid=prev_cid, atomMap=atom_map
+            )
+            if ring_rmsd < rmsd_cut:
+                distinct = False
+                break
+        if distinct:
+            picked_cids.append(cid)
+            rel_energies.append(round(rel_e, 3))
+        if len(picked_cids) >= max_confs:
+            break
+
+    if not picked_cids:
+        picked_cids = [valid_pairs[0][0]]
+        rel_energies = [0.0]
+
+    confs_out: list[Chem.Mol] = []
+    for cid in picked_cids:
+        single = Chem.Mol(work)
+        conf = Chem.Conformer(work.GetConformer(cid))
+        single.RemoveAllConformers()
+        single.AddConformer(conf, assignId=True)
+        confs_out.append(single)
+
+    note = (
+        f"含非芳香环（{len(ring_atoms)} 个环重原子）：在 {len(cids)} 个构象中筛选出 "
+        f"{len(confs_out)} 个环构象差异 > {rmsd_cut:.2f} Å 的低能构象（能量窗口 {e_window:.1f} kcal/mol）"
+    )
+    return confs_out, rel_energies, note

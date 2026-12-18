@@ -460,7 +460,7 @@ class AgentWorkspace:
         if sys.stdout.isatty():
             self.clear()
             if show_header:
-                console.print(make_header(version="2.0.5", gpu_info=self.gpu_info))
+                console.print(make_header(version="2.1.0", gpu_info=self.gpu_info))
 
     def refresh(self) -> None:
         """Redraws the entire workspace canvas in place."""
@@ -471,7 +471,7 @@ class AgentWorkspace:
 
         if self.current_view is not None:
             self.clear()
-            console.print(make_header(version="2.0.5", gpu_info=self.gpu_info))
+            console.print(make_header(version="2.1.0", gpu_info=self.gpu_info))
             console.print(self.current_view)
 
         if self.flash_notice:
@@ -658,7 +658,7 @@ def run_agent_repl(store: Any = None) -> int:
     # 1. Non-interactive pipe/stream execution (e.g. cat commands.txt | dockstudio)
     if not sys.stdin.isatty():
         console.print()
-        console.print(make_header(version="2.0.5", gpu_info=gpu_info))
+        console.print(make_header(version="2.1.0", gpu_info=gpu_info))
         console.print(
             "[dim]输入 [bold #D77757]/help[/bold #D77757] 查看命令列表，"
             "输入 [bold #D77757]/exit[/bold #D77757] 退出交互环境[/dim]\n"

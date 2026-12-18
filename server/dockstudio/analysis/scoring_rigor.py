@@ -5,8 +5,10 @@ and virtual screening enrichment analytics (BEDROC, AUROC, EF1%, EF5%)."""
 
 from __future__ import annotations
 
+import collections
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1059,26 +1061,158 @@ def evaluate_solvent_strain(
 # ---------------------------------------------------------------------------
 
 
+def _same_heavy_graph(a: Chem.Mol | None, b: Chem.Mol | None) -> bool:
+    """Verify heavy-atom count, element multiset, and bidirectional isomorphism."""
+    if a is None or b is None:
+        return False
+    if a.GetNumHeavyAtoms() != b.GetNumHeavyAtoms():
+        return False
+    ca = collections.Counter(at.GetAtomicNum() for at in a.GetAtoms() if at.GetAtomicNum() > 1)
+    cb = collections.Counter(at.GetAtomicNum() for at in b.GetAtoms() if at.GetAtomicNum() > 1)
+    if ca != cb:
+        return False
+    sa, sb = Chem.Mol(a), Chem.Mol(b)
+    for m in (sa, sb):
+        for bond in m.GetBonds():
+            bond.SetBondType(Chem.BondType.SINGLE)
+            bond.SetIsAromatic(False)
+        for atom in m.GetAtoms():
+            atom.SetIsAromatic(False)
+    return bool(sa.HasSubstructMatch(sb) and sb.HasSubstructMatch(sa))
+
+
+def _pairwise_heavy_rmsds(
+    poses: Sequence[Chem.Mol],
+    *,
+    in_place: bool = True,
+) -> list[float]:
+    heavy_poses = [Chem.RemoveHs(p) for p in poses]
+    rmsds: list[float] = []
+    n = len(heavy_poses)
+    for i in range(n):
+        for j in range(i + 1, n):
+            p1, p2 = heavy_poses[i], heavy_poses[j]
+            if not _same_heavy_graph(p1, p2):
+                rmsds.append(999.0)
+                continue
+            try:
+                if in_place:
+                    r = float(AllChem.CalcRMS(p1, p2))
+                else:
+                    r = float(AllChem.GetBestRMS(Chem.Mol(p1), Chem.Mol(p2)))
+            except Exception:
+                r = 999.0
+            rmsds.append(r)
+    return rmsds
+
+
+def evaluate_multiseed_convergence(
+    poses: Sequence[Chem.Mol | None],
+    affinities: Sequence[float],
+    *,
+    seeds: Sequence[int] | None = None,
+    min_distinct_seeds: int = 2,
+    max_sigma_dG: float = 0.35,
+    max_rmsd_seed: float = 2.0,
+    in_place: bool = True,
+) -> dict[str, Any]:
+    """Strict multi-seed convergence audit returning full diagnostics.
+
+    Requires at least ``min_distinct_seeds`` (default 2) valid poses, distinct
+    seeds when ``seeds`` is supplied, exact heavy-graph isomorphism across all
+    pairs, ``std_affinity <= max_sigma_dG``, and ``max_rmsd <= max_rmsd_seed``.
+    """
+    if not affinities:
+        return {
+            "mean_affinity": 0.0,
+            "std_affinity": 0.0,
+            "mean_rmsd": 0.0,
+            "max_rmsd": 0.0,
+            "pairwise_rmsds": [],
+            "n_valid_poses": 0,
+            "n_distinct_seeds": 0,
+            "seeds_complete": False,
+            "is_converged": False,
+            "reason": "empty_affinities",
+        }
+    mean_aff = float(np.mean(affinities))
+    std_aff = float(np.std(affinities, ddof=1)) if len(affinities) > 1 else 0.0
+    valid_poses = [p for p in poses if p is not None and p.GetNumConformers() > 0]
+    distinct_seeds = (
+        len({int(s) for s in seeds if s is not None})
+        if seeds is not None
+        else len(valid_poses)
+    )
+    req = max(2, int(min_distinct_seeds))
+    rmsds = _pairwise_heavy_rmsds(valid_poses, in_place=in_place) if len(valid_poses) >= 2 else []
+    mean_rmsd = float(np.mean(rmsds)) if rmsds else 0.0
+    max_rmsd = float(max(rmsds)) if rmsds else 0.0
+    expected_pairs = req * (req - 1) // 2
+    seeds_complete = (
+        len(valid_poses) >= req
+        and distinct_seeds >= req
+        and len(rmsds) >= expected_pairs
+    )
+    reason = "ok"
+    if not math.isfinite(mean_aff) or not math.isfinite(std_aff):
+        is_converged = False
+        reason = "non_finite_affinity"
+    elif not seeds_complete:
+        is_converged = False
+        reason = f"insufficient_distinct_seeds({distinct_seeds}<{req}_or_poses={len(valid_poses)})"
+    elif std_aff > max_sigma_dG:
+        is_converged = False
+        reason = f"affinity_std_exceeded({std_aff:.4f}>{max_sigma_dG})"
+    elif max_rmsd > max_rmsd_seed:
+        is_converged = False
+        reason = f"max_rmsd_exceeded({max_rmsd:.4f}>{max_rmsd_seed})"
+    else:
+        is_converged = True
+    return {
+        "mean_affinity": round(mean_aff, 4),
+        "std_affinity": round(std_aff, 4),
+        "mean_rmsd": round(mean_rmsd, 4),
+        "max_rmsd": round(max_rmsd, 4),
+        "pairwise_rmsds": [round(r, 4) for r in rmsds],
+        "n_valid_poses": len(valid_poses),
+        "n_distinct_seeds": distinct_seeds,
+        "seeds_complete": seeds_complete,
+        "is_converged": is_converged,
+        "reason": reason,
+    }
+
+
 def compute_multiseed_convergence(
     poses: list[Chem.Mol],
     affinities: list[float],
     max_sigma_dG: float = 0.35,
     max_rmsd_seed: float = 2.0,
     in_place: bool = True,
+    *,
+    seeds: Sequence[int] | None = None,
+    min_distinct_seeds: int | None = None,
+    use_max_rmsd: bool = True,
 ) -> tuple[float, float, float, bool]:
     """Evaluates multi-seed docking convergence across independent random seeds.
 
     Calculates:
         1. Mean affinity μ_ΔG
         2. Standard deviation σ_ΔG (must be <= max_sigma_dG, default 0.35 kcal/mol)
-        3. Mean pairwise symmetry-corrected automorphic RMSD (must be <= max_rmsd_seed, default 2.0 Å)
+        3. Pairwise symmetry-corrected automorphic RMSD across valid poses
+           (enforces exact heavy-graph isomorphism and checks ``max(rmsd) <= max_rmsd_seed``
+           by default so one divergent seed cannot hide behind the mean).
 
     Args:
         poses: List of 3D Mol poses from independent seeds.
         affinities: List of docking affinities corresponding to each seed.
         max_sigma_dG: Maximum allowed affinity standard deviation (kcal/mol).
-        max_rmsd_seed: Maximum allowed mean pairwise RMSD (Å).
+        max_rmsd_seed: Maximum allowed pairwise RMSD (Å).
         in_place: If True, uses in-pocket CalcRMS; if False, uses superimposed GetBestRMS.
+        seeds: Optional seed labels aligned with ``poses``; when supplied, verifies
+            independent seeds without duplicates (e.g. rejects ``[42, 42, 42]``).
+        min_distinct_seeds: Optional minimum distinct valid seeds required for convergence.
+        use_max_rmsd: If True (default), checks ``max(rmsds) <= max_rmsd_seed``;
+            if False, falls back to ``mean(rmsds) <= max_rmsd_seed``.
 
     Returns:
         tuple (mean_affinity, std_affinity, mean_rmsd, is_converged).
@@ -1090,28 +1224,23 @@ def compute_multiseed_convergence(
     std_aff = float(np.std(affinities, ddof=1)) if len(affinities) > 1 else 0.0
 
     valid_poses = [p for p in poses if p is not None and p.GetNumConformers() > 0]
-    if len(valid_poses) < 2:
+    if seeds is not None or min_distinct_seeds is not None:
+        req = max(2, int(min_distinct_seeds or 2))
+        distinct_seeds = (
+            len({int(s) for s in seeds if s is not None})
+            if seeds is not None
+            else len(valid_poses)
+        )
+        if len(valid_poses) < req or distinct_seeds < req:
+            return round(mean_aff, 4), round(std_aff, 4), 0.0, False
+    elif len(valid_poses) < 2:
         is_converged = bool(std_aff <= max_sigma_dG)
         return round(mean_aff, 4), round(std_aff, 4), 0.0, is_converged
 
-    # Remove hydrogens to prevent automorphism mapping combinatorial explosion
-    heavy_poses = [Chem.RemoveHs(p) for p in valid_poses]
-    rmsds: list[float] = []
-    n = len(heavy_poses)
-    for i in range(n):
-        for j in range(i + 1, n):
-            p1, p2 = heavy_poses[i], heavy_poses[j]
-            try:
-                if in_place:
-                    r = AllChem.CalcRMS(p1, p2)
-                else:
-                    r = AllChem.GetBestRMS(Chem.Mol(p1), Chem.Mol(p2))
-            except Exception:
-                r = 999.0
-            rmsds.append(r)
-
+    rmsds = _pairwise_heavy_rmsds(valid_poses, in_place=in_place)
     mean_rmsd = float(np.mean(rmsds)) if rmsds else 0.0
-    is_converged = bool((std_aff <= max_sigma_dG) and (mean_rmsd <= max_rmsd_seed))
+    rmsd_gate = float(max(rmsds)) if (rmsds and use_max_rmsd) else mean_rmsd
+    is_converged = bool((std_aff <= max_sigma_dG) and (rmsd_gate <= max_rmsd_seed))
 
     return round(mean_aff, 4), round(std_aff, 4), round(mean_rmsd, 4), is_converged
 

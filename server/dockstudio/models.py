@@ -131,10 +131,20 @@ class LigandQCProfile(BaseModel):
     murcko_scaffold: str = ""
     is_glycoside: bool = False
     parent_glycoside_id: str | None = None
-    derivative_type: Literal["original", "aglycone", "stereoisomer"] = "original"
+    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = (
+        "original"
+    )
     min_energy_kcal: float | None = None
     pains_alerts: list[str] = Field(default_factory=list)
     tcm_warnings: list[str] = Field(default_factory=list)
+    covalent_warheads: list[str] = Field(
+        default_factory=list,
+        description="疑似共价反应弹头警示（如丙烯酰胺、氯乙酰胺、环氧等）",
+    )
+    is_peptide: bool = Field(
+        default=False,
+        description="是否含连续 >=4 个肽键（疑似多肽，Vina 系引擎不擅长）",
+    )
     #: Physiological-pH protonation model (P0b-7).  ``None`` = no pH correction was
     #: applied (the neutral standard state); ``7.4`` = the documented default.  The
     #: *details* of what changed live in ``protonation_changes`` so a delivered
@@ -212,7 +222,9 @@ class PreparedLigand(BaseModel):
     name: str | None = None
     qc_profile: LigandQCProfile | None = None
     min_energy_kcal: float | None = None
-    derivative_type: Literal["original", "aglycone", "stereoisomer"] = "original"
+    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = (
+        "original"
+    )
     parent_id: str | None = None
     #: Every parent this derivative came from, in discovery order (P0b-7).  A
     #: shared aglycone hydrolysed from two different glycosides keeps both, so

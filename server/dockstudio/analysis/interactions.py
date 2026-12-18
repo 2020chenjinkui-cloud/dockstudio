@@ -6,8 +6,11 @@ import json
 import logging
 import math
 import platform
+import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 # 导入顺序是刻意的：Linux 上 openbabel 的插件/符号解析与 rdkit 存在加载顺序约束，
 # 必须 rdkit 先加载；isort 若重排会破坏该约束，故用 isort: off 固定本段顺序。
@@ -546,3 +549,97 @@ def analyze_job_poses(
         cache_path.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
         analyses.append(analysis)
     return analyses
+
+
+# ---------------------------------------------------------------------------
+# Reference-control interaction fingerprint & Tanimoto overlap
+# ---------------------------------------------------------------------------
+
+
+def _norm_residue_key(residue: str) -> str:
+    """Normalize residue identifiers like ``ASP25:A`` / ``ASP25A`` / ``ASP 25 A``."""
+    raw = str(residue or "").strip().upper()
+    if not raw:
+        return ""
+    m = re.match(r"^([A-Z]{2,4})\s*[:\-]?\s*(-?\d+)\s*(?:[:\-]\s*([A-Z0-9_])|([A-Z]))?$", raw)
+    if m:
+        resn, rnum = m.group(1), m.group(2)
+        ch = m.group(3) or m.group(4)
+        return f"{resn}{rnum}:{ch}" if ch else f"{resn}{rnum}"
+    return re.sub(r"\s+", "", raw)
+
+
+def compute_interaction_tanimoto(
+    query_interactions: Sequence[Interaction],
+    ref_interactions: Sequence[Interaction],
+) -> dict[str, Any]:
+    """Compute residue-level and typed-interaction Tanimoto overlaps against a reference ligand."""
+    q_res = {k for it in query_interactions if (k := _norm_residue_key(it.residue))}
+    r_res = {k for it in ref_interactions if (k := _norm_residue_key(it.residue))}
+    q_typed = {
+        (k, str(it.type or "").strip().lower())
+        for it in query_interactions
+        if (k := _norm_residue_key(it.residue))
+    }
+    r_typed = {
+        (k, str(it.type or "").strip().lower())
+        for it in ref_interactions
+        if (k := _norm_residue_key(it.residue))
+    }
+
+    if not r_res:
+        status = "empty_reference"
+        res_tanimoto: float | None = None
+        typed_tanimoto: float | None = None
+    elif not q_res:
+        status = "empty_query"
+        res_tanimoto = 0.0
+        typed_tanimoto = 0.0
+    else:
+        status = "ok"
+        res_union = len(q_res | r_res)
+        typed_union = len(q_typed | r_typed)
+        res_tanimoto = round(len(q_res & r_res) / res_union, 4) if res_union else None
+        typed_tanimoto = round(len(q_typed & r_typed) / typed_union, 4) if typed_union else None
+
+    shared_res = sorted(q_res & r_res)
+    shared_typed = sorted(f"{res}({kind})" for res, kind in (q_typed & r_typed))
+    return {
+        "status": status,
+        "residue_tanimoto": res_tanimoto,
+        "typed_tanimoto": typed_tanimoto,
+        "n_query_residues": len(q_res),
+        "n_ref_residues": len(r_res),
+        "n_shared_residues": len(shared_res),
+        "shared_residues": shared_res,
+        "query_only_residues": sorted(q_res - r_res),
+        "ref_only_residues": sorted(r_res - q_res),
+        "shared_typed": shared_typed,
+    }
+
+
+def compare_pose_to_reference_interactions(
+    protein_pdb: Path,
+    pose_sdf: Path,
+    ref_sdf: Path,
+    work_dir: Path,
+    *,
+    use_plip: bool = True,
+) -> dict[str, Any]:
+    """Run interaction analysis on ``pose_sdf`` and ``ref_sdf`` against the same receptor PDB
+    and report residue-level and typed PLIP/builtin Tanimoto overlap."""
+    wd = Path(work_dir)
+    q_dir = wd / "query"
+    r_dir = wd / "reference"
+    q_dir.mkdir(parents=True, exist_ok=True)
+    r_dir.mkdir(parents=True, exist_ok=True)
+    q_res = analyze_pose_interactions_only(protein_pdb, pose_sdf, q_dir, use_plip=use_plip)
+    r_res = analyze_pose_interactions_only(protein_pdb, ref_sdf, r_dir, use_plip=use_plip)
+    overlap = compute_interaction_tanimoto(q_res.interactions, r_res.interactions)
+    return {
+        "query_source": q_res.source,
+        "ref_source": r_res.source,
+        "query_n_interactions": len(q_res.interactions),
+        "ref_n_interactions": len(r_res.interactions),
+        **overlap,
+    }

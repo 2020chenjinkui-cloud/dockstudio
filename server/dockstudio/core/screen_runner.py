@@ -5009,12 +5009,28 @@ class ScreeningRunner:
         """Computes convergence, strain-corrected affinity and efficiencies for Tier 2."""
         # P0a-3: a positive seed affinity is a failed dock - it must not enter the
         # multi-seed mean/std, the convergence test or the strain-corrected SILE.
-        valid_affs = [a for a in affinities if _affinity_is_physical(a)]
+        valid_pairs = [
+            (orig_idx, a, m, sd)
+            for orig_idx, (a, m, sd) in enumerate(zip(affinities, poses_mols, seed_dirs))
+            if _affinity_is_physical(a)
+        ]
+        valid_affs = [a for _idx, a, _m, _sd in valid_pairs]
         # Poses are paired with their own affinity, so the strain is measured on a
         # *physical* seed instead of whichever pose happens to be seed 0.
-        valid_mols = [
-            m for a, m in zip(affinities, poses_mols) if _affinity_is_physical(a) and m is not None
-        ]
+        valid_mols = [m for _idx, _a, m, _sd in valid_pairs if m is not None]
+        configured_seeds = list(getattr(self.config, "tier2_seeds", []) or [])
+        distinct_configured_seeds = len({int(s) for s in configured_seeds if s is not None})
+        valid_seed_labels: list[int] | None = None
+        parsed_seeds: list[int] = []
+        for orig_idx, _a, m, _sd in valid_pairs:
+            if m is None:
+                continue
+            if orig_idx < len(configured_seeds):
+                parsed_seeds.append(int(configured_seeds[orig_idx]))
+            else:
+                parsed_seeds.append(orig_idx)
+        if len(parsed_seeds) == len(valid_mols):
+            valid_seed_labels = parsed_seeds
 
         # "Positive affinity = failed dock" applies to the *ligand*, not only to
         # the seeds it is averaged over: one unphysical seed means the engine
@@ -5038,11 +5054,18 @@ class ScreeningRunner:
             )
 
         if valid_affs:
+            conv_kwargs: dict[str, Any] = {
+                "max_sigma_dG": self.config.max_sigma_dG,
+                "max_rmsd_seed": self.config.max_rmsd_seed,
+            }
+            if distinct_configured_seeds >= 2:
+                conv_kwargs["min_distinct_seeds"] = distinct_configured_seeds
+                if valid_seed_labels is not None:
+                    conv_kwargs["seeds"] = valid_seed_labels
             mean_aff, std_aff, mean_rmsd, is_conv = compute_multiseed_convergence(
                 valid_mols,
                 valid_affs,
-                max_sigma_dG=self.config.max_sigma_dG,
-                max_rmsd_seed=self.config.max_rmsd_seed,
+                **conv_kwargs,
             )
         else:
             mean_aff, std_aff, mean_rmsd, is_conv = 999.0, 0.0, 999.0, False

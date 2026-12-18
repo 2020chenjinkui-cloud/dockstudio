@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from rdkit import Chem
@@ -65,6 +65,52 @@ def _posebusters_available() -> bool:
     return True
 
 
+_POSEBUSTERS_MIN_RULES_DOCK = 18
+_POSEBUSTERS_MIN_RULES_MOL = 10
+
+
+def extract_posebusters_checks(
+    values: dict[str, object] | Any,
+    *,
+    expected_min: int = _POSEBUSTERS_MIN_RULES_DOCK,
+) -> dict[str, bool]:
+    """Validate PoseBusters boolean outputs strictly.
+
+    Rejects string booleans (e.g. ``"False"``), ``None``/``NaN`` entries, and
+    incomplete rule sets so an interrupted or non-applicable PoseBusters run
+    cannot silently masquerade as a full pass.
+    """
+    items = values.items() if hasattr(values, "items") else list(values)
+    checks: dict[str, bool] = {}
+    missing_or_nan: list[str] = []
+    bad_str: list[str] = []
+    for k, v in items:
+        key = str(k)
+        if key.lower().startswith("rmsd"):
+            continue
+        if isinstance(v, (bool, np.bool_)):
+            checks[key] = bool(v)
+        elif isinstance(v, str) and v.strip().lower() in ("true", "false"):
+            bad_str.append(f"{key}={v!r}")
+        elif v is None or (isinstance(v, float) and math.isnan(v)):
+            missing_or_nan.append(key)
+        else:
+            bad_str.append(f"{key}={v!r}")
+    if bad_str:
+        raise ValueError(
+            f"PoseBusters 返回非法非布尔检查值（拒绝按真值解析）：{', '.join(bad_str[:6])}"
+        )
+    if missing_or_nan:
+        raise ValueError(
+            f"PoseBusters 存在未完成/NaN 的必需检查项：{', '.join(missing_or_nan[:6])}"
+        )
+    if len(checks) < expected_min:
+        raise ValueError(
+            f"PoseBusters 返回的有效布尔检查项不完整（有效 {len(checks)} 项，预期至少 {expected_min} 项）"
+        )
+    return checks
+
+
 def _run_posebusters(pose_sdf: Path, pose_index: int, protein_pdb: Path | None = None) -> PoseCheck:
     from posebusters import PoseBusters
 
@@ -97,23 +143,22 @@ def _run_posebusters(pose_sdf: Path, pose_index: int, protein_pdb: Path | None =
         df = buster.bust(pred)
     issues: list[PoseCheckIssue] = []
     ok = True
-    # bust() returns a DataFrame of rule -> True/False/NaN per molecule
-    import math
-
-    if df is not None and len(df.columns):
-        row = df.iloc[0]
-        for rule, value in row.items():
-            is_nan = isinstance(value, float) and math.isnan(value)
-            passed = True if is_nan else bool(value)  # NaN -> rule not applicable -> pass
-            if not passed:
-                ok = False
-                issues.append(
-                    PoseCheckIssue(
-                        rule=str(rule),
-                        severity="error",
-                        message=f"PoseBusters 规则 {rule} 未通过：姿态几何异常，建议检查该姿态。",
-                    )
+    if df is None or len(df) == 0 or not len(df.columns):
+        raise ValueError("PoseBusters 返回空结果表")
+    expected_min = (
+        _POSEBUSTERS_MIN_RULES_DOCK if cond is not None else _POSEBUSTERS_MIN_RULES_MOL
+    )
+    checks = extract_posebusters_checks(df.iloc[0], expected_min=expected_min)
+    for rule, passed in checks.items():
+        if not passed:
+            ok = False
+            issues.append(
+                PoseCheckIssue(
+                    rule=rule,
+                    severity="error",
+                    message=f"PoseBusters 规则 {rule} 未通过：姿态几何异常，建议检查该姿态。",
                 )
+            )
     return PoseCheck(pose_index=pose_index, ok=ok, source="posebusters", issues=issues)
 
 
