@@ -81,6 +81,173 @@ GPU engines (gnina / Uni-Dock) currently support **Linux + NVIDIA**; the install
 
 Running your own targets? Drop a receptor PDB (from RCSB) and a ligand (SDF from PubChem, or paste a SMILES) — the guidance cards in each step explain the accepted formats.
 
+## CLI & Agent Operation Guide (v2.2.0)
+
+> Tip: when `--box-center` starts with a negative coordinate (e.g., `-22.788,-12.161,10.307`), always use the `=` syntax `--box-center="-22.788,-12.161,10.307"` so the CLI parser never treats it as a short flag.
+
+### 1. Desktop app: dual-layer offline delivery bundle (`delivery-*.zip`)
+
+After a single docking job or batch screen finishes, export the delivery archive from the results view or via the local REST API:
+
+- Single job: `GET /api/jobs/{jid}/delivery.zip` (`delivery-job-{jid}.zip`)
+- Batch screen: `GET /api/batches/{bid}/delivery.zip?top_n=20` (`delivery-batch-{bid}.zip`)
+
+Archive layout (both human-readable and agent-ready):
+
+```text
+delivery-*.zip
+├── README.md        # Delivery overview and key summary metrics
+├── report.html      # Self-contained offline 3D report (bundled 3Dmol-min.js)
+├── tables/          # Structured CSV tables (rankings, interactions, funnel stats)
+├── raw/             # Full raw receptor/ligand/pose structures and configs
+└── manifest.json    # Machine-readable manifest (SHA256 checksums, params, env fingerprint)
+```
+
+### 2. High-throughput screening, live telemetry & diagnostics (`screen` + `inspect`)
+
+```bash
+# HTVS with JSONL event stream, early high-failure graceful stop (exit code 3), and pose compaction
+dockstudio screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --jsonl-events \
+  --fail-fast-on-anomaly \
+  --scratch-policy compact \
+  -o ./run_out
+```
+
+- **Live telemetry**: continuously writes `live_telemetry.json` (throughput, stage counts, failure rate, anomaly status) for external agents/monitors.
+- **Scratch compaction**: `--scratch-policy compact` (default) streams `tier1/tier2` `MODEL 1` poses into `intermediate_poses.jsonl.gz` and cleans up small temporary files. Use `keep` to retain all raw directories or `purge` to delete them without archiving.
+- **Slicing & diagnostics (`inspect`)**:
+
+```bash
+# Run overview & diagnostic prescriptions (JSON for agents)
+dockstudio inspect ./run_out --view overview --json
+dockstudio inspect ./run_out --view diagnostics --json
+
+# Filter clean top hits / elimination causes / chemotype & cluster summaries
+dockstudio inspect ./run_out --view top --only-clean --sort ecr --limit 20 --json
+dockstudio inspect ./run_out --view eliminated --limit 20 --json
+dockstudio inspect ./run_out --view chemotypes --json
+dockstudio inspect ./run_out --view clusters --json
+
+# Full lifecycle trace for a single ligand
+dockstudio inspect ./run_out --view ligand --ligand-id <LIGAND_ID> --json
+```
+
+### 3. Active learning screening (`dockstudio al-screen`)
+
+Loads the library lazily in 2D and performs on-demand 3D preparation only for candidates selected by the surrogate model each round:
+
+```bash
+# Initial diversity seed batch + surrogate-guided acquisition rounds
+dockstudio al-screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --init-batch 50 \
+  --batch-size 50 \
+  --rounds 5 \
+  --surrogate auto \
+  --target penalized \
+  --acquisition ucb \
+  -c 16 --cpu-per-job 2 --prep-workers 4 \
+  -o ./al_out \
+  --json
+
+# Resume from al_checkpoint.jsonl for additional rounds
+dockstudio al-screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --resume --rounds 8 \
+  -o ./al_out \
+  --json
+```
+
+Key options:
+- `--surrogate auto|tanimoto_gp|ridge`: `auto` (default) uses exact `TanimotoKernelGP` up to 2,500 training samples and switches to bootstrap `Ridge` above that.
+- `--target affinity|sile|penalized`: optimize ΔG (`affinity`), size-independent ligand efficiency (`sile`), or MW/cLogP/PAINS-debiased score (`penalized`).
+- `--acquisition ucb|ei|greedy`: exploration/exploitation rule (`ucb` uses `--kappa`, default `1.5`).
+
+### 4. Conserved pocket waters (`prep --keep-waters`) & ensemble screening (`ensemble-screen`)
+
+```bash
+# Keep neutral TIP3P crystallographic waters inside the pocket passing B-factor & H-bond thresholds
+dockstudio prep receptor \
+  -i 1hsg.pdb \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --keep-waters pocket \
+  --water-max-bfactor 40 \
+  --water-min-hbonds 2 \
+  --non-interactive --json
+# Also accepts --keep-waters none | all | "A:324,A:332"
+
+# Multi-conformation ensemble: 12 A pocket C-alpha Kabsch box mapping + shared 3D prep + Boltzmann fusion
+dockstudio ensemble-screen \
+  -r 8YP5=8yp5.pdb \
+  -r 3ALN=3aln.pdb \
+  -l library.smi \
+  --box-center="-22.788,-12.161,10.307" \
+  --box-size="22.5,22.5,22.5" \
+  --keep-waters pocket \
+  --mode screen \
+  --weights "0.5,0.5" \
+  -c 16 --cpu-per-job 2 \
+  -o ./ensemble_out \
+  --json
+```
+
+For large libraries, switch `--mode screen` to `--mode al-screen` and pass `--init-batch` / `--batch-size` / `--rounds` / `--surrogate` / `--target`. Outputs include `ensemble_results.csv`, `cross_validation_matrix.csv`, `best_poses/`, and `ensemble_summary.json`.
+
+### 5. 3D orthogonal refinement & deterministic recalculation (`refine` + `verify`)
+
+```bash
+# Pocket-restrained relaxation + Vina rescoring (honestly falls back to RDKit MMFF94s if OpenMM is absent)
+dockstudio refine ./run_out --top-n 10 --backend auto --rescore-vina --json
+
+# Compute 3D orthogonal consensus against a Boltz-2 / AI prediction directory
+dockstudio refine ./run_out --boltz-dir ./boltz_preds --top-n 10 --json
+
+# Deterministic T1/T2 verification via local Vina redocking
+dockstudio verify ./run_out --recalculate --json
+```
+
+### 6. Native MCP server (`dockstudio mcp`, 16 tools)
+
+Zero-dependency JSON-RPC 2.0 MCP server over `stdio` for Claude Desktop, Cursor, or any MCP-compatible agent client:
+
+```bash
+# List all 16 registered tools and JSON Schemas
+dockstudio mcp --list-tools --json
+
+# Direct single-call smoke test
+dockstudio mcp --call-tool dockstudio_engines --json
+```
+
+Client `mcpServers` config snippet (you can use the absolute path to `bin/dockstudio` in your conda/venv):
+
+```json
+{
+  "mcpServers": {
+    "dockstudio": {
+      "command": "dockstudio",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Registered **16 MCP tools**:
+- **Environment & prep (4)**: `dockstudio_engines`, `dockstudio_detect_pockets`, `dockstudio_prep_receptor`, `dockstudio_prep_ligand`
+- **Synchronous docking & screening (4)**: `dockstudio_dock`, `dockstudio_screen`, `dockstudio_al_screen`, `dockstudio_ensemble_screen`
+- **Async long-running task handles (5)**: `dockstudio_screen_start`, `dockstudio_al_screen_start`, `dockstudio_ensemble_screen_start`, `dockstudio_task_status`, `dockstudio_task_cancel`
+- **Diagnostics, refinement & verification (3)**: `dockstudio_inspect`, `dockstudio_refine`, `dockstudio_verify`
+
 ## Docker
 
 ```bash

@@ -81,6 +81,173 @@ GPU 引擎（gnina / Uni-Dock）目前支持 **Linux + NVIDIA**；安装包全�
 
 跑自己的靶点？放入受体 PDB（RCSB 下载）和配体（PubChem 的 SDF，或直接粘 SMILES）—— 每一步的指引卡都会说明接受的格式。
 
+## CLI 与 Agent 操作指南（v2.2.0）
+
+> 提示：若 `--box-center` 坐标以负号开头（例如 `-22.788,-12.161,10.307`），请务必使用等号写法 `--box-center="-22.788,-12.161,10.307"`，避免被 CLI 参数解析器误判为选项标志。
+
+### 1. 三端桌面端：双轨离线结果交付包（`delivery-*.zip`）
+
+完成单分子对接或批量筛选后，既可在桌面端结果页点击导出交付包，也可直接调用本地 REST 端点获取：
+
+- 单任务：`GET /api/jobs/{jid}/delivery.zip`（下载文件名：`delivery-job-{jid}.zip`）
+- 批量筛选：`GET /api/batches/{bid}/delivery.zip?top_n=20`（下载文件名：`delivery-batch-{bid}.zip`）
+
+压缩包内同时兼顾人工审阅与 Agent 自动化读取：
+
+```text
+delivery-*.zip
+├── README.md        # 交付概览与关键指标摘要
+├── report.html      # 离线自包含 3D 审阅报告（内置 3Dmol-min.js，断网可用）
+├── tables/          # 结构化 CSV 汇总表（排行榜、相互作用、漏斗统计）
+├── raw/             # 原始受体/配体/对接构象结构与配置（保留完整数据）
+└── manifest.json    # 机器可读清单（SHA256 校验和、参数与环境指纹）
+```
+
+### 2. 大吞吐虚拟筛选、实时遥测与自主纠错（`screen` + `inspect`）
+
+```bash
+# 大库筛选：开启逐行 JSONL 遥测流、早期高失败率自动优雅早停（退出码 3）与中间构象拼接压缩归档
+dockstudio screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --jsonl-events \
+  --fail-fast-on-anomaly \
+  --scratch-policy compact \
+  -o ./run_out
+```
+
+- **实时遥测**：运行期间持续写入 `live_telemetry.json`（含吞吐率、阶段计数、失败率与异常状态），供外部 Agent 或监控脚本实时读取。
+- **中间构象治理**：`--scratch-policy compact`（默认）将 `tier1/tier2` 的 `MODEL 1` 流式归档为 `intermediate_poses.jsonl.gz` 并清理海量小文件；另可选 `keep`（全量保留）或 `purge`（直接清理）。
+- **切片查询与异常诊断（`inspect`）**：
+
+```bash
+# 总览与诊断处方（JSON 输出供 Agent 解析）
+dockstudio inspect ./run_out --view overview --json
+dockstudio inspect ./run_out --view diagnostics --json
+
+# 过滤洁净 Top 候选 / 查看淘汰死因 / 化学型与骨架簇统计
+dockstudio inspect ./run_out --view top --only-clean --sort ecr --limit 20 --json
+dockstudio inspect ./run_out --view eliminated --limit 20 --json
+dockstudio inspect ./run_out --view chemotypes --json
+dockstudio inspect ./run_out --view clusters --json
+
+# 单分子全生命周期穿透追踪
+dockstudio inspect ./run_out --view ligand --ligand-id <LIGAND_ID> --json
+```
+
+### 3. 主动学习高通量筛选（`dockstudio al-screen`）
+
+使用纯 2D 惰性加载 + 按需 3D 制备，配合代理模型引导分轮采集（仅对高潜力或高不确定性候选执行 3D 制备与真实对接）：
+
+```bash
+# 首轮随机多样性种子 + 代理模型迭代采集
+dockstudio al-screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --init-batch 50 \
+  --batch-size 50 \
+  --rounds 5 \
+  --surrogate auto \
+  --target penalized \
+  --acquisition ucb \
+  -c 16 --cpu-per-job 2 --prep-workers 4 \
+  -o ./al_out \
+  --json
+
+# 从 al_checkpoint.jsonl 断点续跑更多轮次
+dockstudio al-screen \
+  -r receptor.pdb \
+  -l library.smi \
+  --box-center="13.073,22.467,5.557" \
+  --resume --rounds 8 \
+  -o ./al_out \
+  --json
+```
+
+关键参数：
+- `--surrogate auto|tanimoto_gp|ridge`：`auto`（默认）在训练样本 ≤ 2500 时使用精确核高斯过程 `TanimotoKernelGP`，更大规模自动切换 Bootstrap `Ridge`。
+- `--target affinity|sile|penalized`：`affinity` 优化结合能 ΔG、`sile` 优化尺寸无关效率 SILE、`penalized` 引入 MW/cLogP/PAINS 去偏置惩罚。
+- `--acquisition ucb|ei|greedy`：探索/利用策略（`ucb` 可配合 `--kappa`，默认 `1.5`）。
+
+### 4. 保守口袋结晶水（`prep --keep-waters`）与多构象系综筛选（`ensemble-screen`）
+
+```bash
+# 受体预处理：保留口袋内满足 B-factor 与极性氢键接触阈值的中性 TIP3P 结晶水
+dockstudio prep receptor \
+  -i 1hsg.pdb \
+  --box-center="13.073,22.467,5.557" \
+  --box-size="22.5,22.5,22.5" \
+  --keep-waters pocket \
+  --water-max-bfactor 40 \
+  --water-min-hbonds 2 \
+  --non-interactive --json
+# 也支持 --keep-waters none | all | "A:324,A:332"
+
+# 多构象系综一键编排：12 Å 口袋 Cα Kabsch 自动盒子映射 + 共享配体库 3D 准备 + Boltzmann ΔG 融合
+dockstudio ensemble-screen \
+  -r 8YP5=8yp5.pdb \
+  -r 3ALN=3aln.pdb \
+  -l library.smi \
+  --box-center="-22.788,-12.161,10.307" \
+  --box-size="22.5,22.5,22.5" \
+  --keep-waters pocket \
+  --mode screen \
+  --weights "0.5,0.5" \
+  -c 16 --cpu-per-job 2 \
+  -o ./ensemble_out \
+  --json
+```
+
+大库可将 `--mode screen` 改为 `--mode al-screen` 并传入 `--init-batch` / `--batch-size` / `--rounds` / `--surrogate` / `--target`。输出包含：`ensemble_results.csv`、`cross_validation_matrix.csv`、`best_poses/` 与 `ensemble_summary.json`。
+
+### 5. 3D 正交精修与确定性重算验收（`refine` + `verify`）
+
+```bash
+# 对筛选结果 Top-N 执行口袋约束松弛与 Vina 重打分（无 OpenMM 时诚实回退至 RDKit MMFF94s+软核势）
+dockstudio refine ./run_out --top-n 10 --backend auto --rescore-vina --json
+
+# 结合 Boltz-2 / AI 复合物预测目录计算 3D 正交共识
+dockstudio refine ./run_out --boltz-dir ./boltz_preds --top-n 10 --json
+
+# 确定性验收闭环（调用本地 Vina 真实重对接验算 T1/T2）
+dockstudio verify ./run_out --recalculate --json
+```
+
+### 6. 原生 MCP Server（`dockstudio mcp`，16 个工具）
+
+内置零依赖 JSON-RPC 2.0 MCP Server（`stdio` 传输），可直接接入 Claude Desktop、Cursor 或其他兼容 MCP 的 Agent 客户端：
+
+```bash
+# 列出全部 16 个工具及 JSON Schema
+dockstudio mcp --list-tools --json
+
+# 单次调试调用
+dockstudio mcp --call-tool dockstudio_engines --json
+```
+
+客户端 `mcpServers` 配置示例（`command` 可填绝对路径，如 conda 环境内的 `bin/dockstudio`）：
+
+```json
+{
+  "mcpServers": {
+    "dockstudio": {
+      "command": "dockstudio",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+已注册的 **16 个 MCP 工具**：
+- **环境与准备（4）**：`dockstudio_engines`、`dockstudio_detect_pockets`、`dockstudio_prep_receptor`、`dockstudio_prep_ligand`
+- **同步对接与筛选（4）**：`dockstudio_dock`、`dockstudio_screen`、`dockstudio_al_screen`、`dockstudio_ensemble_screen`
+- **异步长任务句柄（5）**：`dockstudio_screen_start`、`dockstudio_al_screen_start`、`dockstudio_ensemble_screen_start`、`dockstudio_task_status`、`dockstudio_task_cancel`
+- **诊断、精修与验收（3）**：`dockstudio_inspect`、`dockstudio_refine`、`dockstudio_verify`
+
 ## Docker
 
 ```bash
