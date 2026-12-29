@@ -87,7 +87,10 @@ SCREEN_CLI_OPTIONS: tuple[tuple[str, str], ...] = (
     ("--plip-tier3-top-n", "参与 PLIP 分析的 Tier-3 候选数上限 (默认 100)"),
     ("--tier1-ratio", "Tier 1 快速粗筛晋级比例"),
     ("--tier2-ratio", "Tier 2 平衡精筛晋级比例"),
-    ("--seeds", 'Tier 2 多 seed 随机种子列表（留空默认由 OS CSPRNG 生成 3 个，可手填如 "42,1024,2026"）'),
+    (
+        "--seeds",
+        'Tier 2 多 seed 随机种子列表（留空默认由 OS CSPRNG 生成 3 个，可手填如 "42,1024,2026"）',
+    ),
     ("--strain-threshold", "内部构象张力能惩罚上限 (kcal/mol)"),
     ("--tier1-exhaustiveness", "Tier 1 快速粗筛搜索深度 (1-64, Uni-Dock <=4=fast 5..16=balance)"),
     ("--tier1-fast", "Tier 1 快速档 = exhaustiveness 4 (百万级库用)"),
@@ -107,6 +110,13 @@ SCREEN_CLI_OPTIONS: tuple[tuple[str, str], ...] = (
     ("--no-gnina-rescore", "Tier 3 关闭 GNINA CNN 重打分"),
     ("--gpu-id", "指定 GPU 编号写入 CUDA_VISIBLE_DEVICES (如 0 或 0,1)"),
     ("--flex-residues", '柔性侧链残基列表 ("A:181,A:247", 最多 10 个)'),
+    ("--json", "向 stdout 输出纯净 JSON agent_manifest 与诊断纠错处方"),
+    ("--jsonl-events", "运行期流式输出逐行 JSONL 实时遥测与异常事件"),
+    ("--fail-fast-on-anomaly", "早期样本失败率 > 50% 时优雅早停并输出纠错处方 (exit 3)"),
+    (
+        "--scratch-policy",
+        "中间小文件治理策略 (compact=流式压缩归档并清理, keep=保留, purge=仅清理)",
+    ),
     ("--non-interactive", "非交互/无头模式 (参数不全直接报错退出)"),
     ("--demo", "在内置 1HSG 蛋白酶上运行端到端演示"),
     ("-d", "在内置 1HSG 蛋白酶上运行端到端演示 (简写)"),
@@ -141,6 +151,7 @@ SCREEN_CLI_VALUE_OPTIONS: frozenset[str] = frozenset(
         "--cpu-per-job",
         "--gpu-id",
         "--flex-residues",
+        "--scratch-policy",
     }
 )
 
@@ -200,9 +211,12 @@ class SlashCompleter(Completer):
     COMMANDS: ClassVar[list[tuple[str, str]]] = [
         ("/dock", "单分子高精度对接五步向导 (受体 → 口袋 → 配体 → 对接 → 质检)"),
         ("/screen", "大通量虚拟筛选向导 (GPU Uni-Dock / 多进程 Vina)"),
+        ("/al-screen", "摩根指纹代理模型主动学习高通量筛选 (节省 60%~95% 对接算力)"),
+        ("/inspect", "大吞吐筛选结果切片查询、单分子穿透与异常诊断纠错处方"),
+        ("/refine", "物理-AI 三维正交构象比对 (Boltz-2 vs Vina) 与口袋短程力场弛豫"),
         ("/engines", "硬件算力与对接引擎可用性探针"),
         ("/prep", "受体 / 配体准备向导 (加氢、转 PDBQT、质子化)"),
-        ("/verify", "运行 T1-T5 自动化交付物验收套件 (复算外包交付包)"),
+        ("/verify", "运行 T1-T6 自动化交付物验收套件 (复算外包交付包)"),
         ("/audit", "查看不可篡改事件链与 SHA256 指纹"),
         ("/view", "即用即焚内网 Web 3D 快速预览 / 终端 ASCII 查看"),
         ("/help", "查看命令指南与热键提示"),
@@ -286,7 +300,16 @@ class SlashCompleter(Completer):
                 yield from self._screen_completions(arg_text, complete_event)
                 return
 
-            if cmd in ("/verify", "/view", "verify", "view"):
+            if cmd in (
+                "/verify",
+                "/view",
+                "/inspect",
+                "/refine",
+                "verify",
+                "view",
+                "inspect",
+                "refine",
+            ):
                 # Handle optional flags for /view (e.g. /view --ascii <path> or /view -a <path>)
                 if cmd in ("/view", "view"):
                     if arg_text.startswith("-") and " " not in arg_text:
@@ -379,6 +402,11 @@ def _build_welcome_pane(gpu_info: str | None = None) -> Any:
         "/screen", "高通量虚拟筛选向导", "GPU Uni-Dock (1000x) / 多核并行海量小分子库打分"
     )
     table.add_row(
+        "/inspect",
+        "筛选切片查询与自纠错诊断",
+        "毫秒级查询化学型/淘汰死因/单配体穿透并输出参数纠错处方",
+    )
+    table.add_row(
         "/engines", "硬件算力与引擎探针", "探查 CPU、NVIDIA Tesla/GeForce GPU 与对接引擎就绪状态"
     )
     table.add_row(
@@ -460,7 +488,7 @@ class AgentWorkspace:
         if sys.stdout.isatty():
             self.clear()
             if show_header:
-                console.print(make_header(version="2.1.0", gpu_info=self.gpu_info))
+                console.print(make_header(version="2.2.0", gpu_info=self.gpu_info))
 
     def refresh(self) -> None:
         """Redraws the entire workspace canvas in place."""
@@ -471,7 +499,7 @@ class AgentWorkspace:
 
         if self.current_view is not None:
             self.clear()
-            console.print(make_header(version="2.1.0", gpu_info=self.gpu_info))
+            console.print(make_header(version="2.2.0", gpu_info=self.gpu_info))
             console.print(self.current_view)
 
         if self.flash_notice:
@@ -640,6 +668,39 @@ def _dispatch_command(
             workspace.prepare_command_canvas(show_header=False)
         return run_view(target_path, port=port, ascii_mode=ascii_mode)
 
+    if cmd == "/inspect":
+        from ..cli import main as cli_main
+        from .ui import prompt_path
+
+        if not args:
+            target_dir = prompt_path("请输入待诊断/查询的筛选产出目录")
+            ins_argv = ["inspect", str(target_dir)]
+        else:
+            ins_argv = ["inspect", *args]
+        if workspace and "--json" not in args:
+            workspace.prepare_command_canvas(show_header=False)
+        return cli_main(ins_argv)
+
+    if cmd == "/refine":
+        from ..cli import main as cli_main
+        from .ui import prompt_path
+
+        if not args:
+            target_dir = prompt_path("请输入待精修/正交比对的筛选目录或姿态 SDF")
+            ref_argv = ["refine", str(target_dir)]
+        else:
+            ref_argv = ["refine", *args]
+        if workspace and "--json" not in args:
+            workspace.prepare_command_canvas(show_header=False)
+        return cli_main(ref_argv)
+
+    if cmd == "/al-screen":
+        from ..cli import main as cli_main
+
+        if workspace and "--json" not in args:
+            workspace.prepare_command_canvas(show_header=False)
+        return cli_main(["al-screen", *args])
+
     if workspace:
         workspace.flash_notice = (f"未知命令: {raw_cmd} (输入 /help 查看帮助)", "bold #FF6B80")
         workspace.refresh()
@@ -658,7 +719,7 @@ def run_agent_repl(store: Any = None) -> int:
     # 1. Non-interactive pipe/stream execution (e.g. cat commands.txt | dockstudio)
     if not sys.stdin.isatty():
         console.print()
-        console.print(make_header(version="2.1.0", gpu_info=gpu_info))
+        console.print(make_header(version="2.2.0", gpu_info=gpu_info))
         console.print(
             "[dim]输入 [bold #D77757]/help[/bold #D77757] 查看命令列表，"
             "输入 [bold #D77757]/exit[/bold #D77757] 退出交互环境[/dim]\n"

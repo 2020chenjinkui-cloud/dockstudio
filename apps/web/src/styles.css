@@ -827,6 +827,14 @@ button.danger-outline {
   background: #4280f5;
 }
 
+.btn-link.inline {
+  margin-top: 0;
+}
+
+.export-actions {
+  flex-wrap: wrap;
+}
+
 .disclaimer {
   margin-top: 12px;
   font-size: 12px;

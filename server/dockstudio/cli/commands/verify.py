@@ -14,6 +14,7 @@ Acceptance Tests:
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import math
 import re
@@ -66,6 +67,9 @@ class ConfParams:
     seed: int | None = None
     cpu: int = 4
     scoring: str = "vina"
+    tier2_seeds: list[int] = field(default_factory=list)
+    max_sigma_dg: float | None = None
+    flex_pdbqt_rel: str | None = None
     raw_dict: dict[str, Any] = field(default_factory=dict)
 
 
@@ -78,10 +82,12 @@ class DeliveryPackage:
         self.conf_path: Path | None = None
         self.receptor_pdbqt: Path | None = None
         self.receptor_pdb: Path | None = None
+        self.flex_pdbqt: Path | None = None
         self.energy_path: Path | None = None
         self.funnel_path: Path | None = None
         self.library_path: Path | None = None
         self.poses_dir: Path | None = None
+        self.inputs_pdbqt_dir: Path | None = None
         self.crystal_ligand_path: Path | None = None
         self._discover_files()
 
@@ -93,30 +99,77 @@ class DeliveryPackage:
         if len(subdirs) == 1 and len(files_at_root) == 0:
             self.root = subdirs[0]
 
+        energy_candidates: list[tuple[int, Path]] = []
+        energy_priority = {
+            "screening_results.csv": 0,
+            "energy.csv": 1,
+            "energy.xlsx": 2,
+            "batch_scores.csv": 3,
+            "scores.csv": 4,
+        }
+
         for p in self.root.rglob("*"):
             if not p.is_file():
                 continue
             name_lower = p.name.lower()
             if name_lower in ("conf.txt", "vina.conf", "config.txt"):
-                self.conf_path = p
+                if self.conf_path is None or p.parent == self.root:
+                    self.conf_path = p
             elif name_lower == "receptor.pdbqt":
-                self.receptor_pdbqt = p
+                if self.receptor_pdbqt is None or p.parent == self.root:
+                    self.receptor_pdbqt = p
             elif name_lower == "receptor.pdb":
-                self.receptor_pdb = p
-            elif name_lower in ("energy.csv", "energy.xlsx", "screening_results.csv", "scores.csv"):
-                self.energy_path = p
+                if self.receptor_pdb is None or p.parent == self.root:
+                    self.receptor_pdb = p
+            elif name_lower == "flex.pdbqt":
+                if self.flex_pdbqt is None or p.parent == self.root:
+                    self.flex_pdbqt = p
+            elif name_lower in energy_priority:
+                rank = energy_priority[name_lower] - (10 if p.parent == self.root else 0)
+                energy_candidates.append((rank, p))
             elif name_lower in ("funnel.csv", "screening_funnel.csv"):
-                self.funnel_path = p
+                if self.funnel_path is None or p.parent == self.root:
+                    self.funnel_path = p
             elif name_lower in ("library.csv", "library.sdf", "top10.csv", "top10.sdf"):
                 self.library_path = p
-            elif name_lower in ("crystal_ligand.sdf", "crystal_ligand.pdb", "reference_ligand.sdf"):
+            elif name_lower in (
+                "crystal_ligand.sdf",
+                "crystal_ligand.pdb",
+                "reference_ligand.sdf",
+            ) and (self.crystal_ligand_path is None or p.parent == self.root):
                 self.crystal_ligand_path = p
 
-        # Identify poses directory
-        for p in self.root.rglob("*"):
-            if p.is_dir() and p.name.lower() in ("poses", "docking"):
-                self.poses_dir = p
+        if energy_candidates:
+            energy_candidates.sort(key=lambda item: (item[0], str(item[1])))
+            self.energy_path = energy_candidates[0][1]
+
+        # Identify archived pre-docking input PDBQT directory (D4 deterministic recalculation)
+        for candidate_inputs in (
+            self.root / "inputs_pdbqt",
+            self.root / "raw" / "inputs_pdbqt",
+        ):
+            if candidate_inputs.is_dir():
+                self.inputs_pdbqt_dir = candidate_inputs
                 break
+        if self.inputs_pdbqt_dir is None:
+            for p in self.root.rglob("*"):
+                if p.is_dir() and p.name.lower() == "inputs_pdbqt":
+                    self.inputs_pdbqt_dir = p
+                    break
+
+        # Identify poses directory: always prefer delivered poses/ over scratch docking/
+        if (self.root / "poses").is_dir():
+            self.poses_dir = self.root / "poses"
+        elif (self.root / "raw" / "poses").is_dir():
+            self.poses_dir = self.root / "raw" / "poses"
+        else:
+            for preferred_name in ("poses", "docking"):
+                for p in self.root.rglob("*"):
+                    if p.is_dir() and p.name.lower() == preferred_name:
+                        self.poses_dir = p
+                        break
+                if self.poses_dir is not None:
+                    break
         # Fallback: root 直接放了 pose_*.sdf
         if not self.poses_dir and (
             list(self.root.glob("pose_*.sdf")) or list(self.root.glob("*_pose*.sdf"))
@@ -176,6 +229,24 @@ def parse_conf_file(conf_path: Path) -> ConfParams:
     except ValueError as exc:
         raise ValueError(f"conf.txt 盒子坐标包含非数值内容: {exc}") from exc
 
+    tier2_seeds: list[int] = []
+    if raw.get("tier2_seeds"):
+        for tok in raw["tier2_seeds"].replace(";", ",").split(","):
+            tok = tok.strip()
+            if tok:
+                try:
+                    tier2_seeds.append(int(tok))
+                except ValueError:
+                    pass
+    max_sigma_dg: float | None = None
+    if raw.get("max_sigma_dg"):
+        try:
+            val = float(raw["max_sigma_dg"])
+            if math.isfinite(val) and val > 0.0:
+                max_sigma_dg = val
+        except ValueError:
+            pass
+
     return ConfParams(
         center=center,
         size=size,
@@ -185,6 +256,9 @@ def parse_conf_file(conf_path: Path) -> ConfParams:
         seed=int(raw["seed"]) if raw.get("seed") else None,
         cpu=int(raw.get("cpu", 4)),
         scoring=raw.get("scoring", "vina"),
+        tier2_seeds=tier2_seeds,
+        max_sigma_dg=max_sigma_dg,
+        flex_pdbqt_rel=raw.get("flex_pdbqt") or None,
         raw_dict=raw,
     )
 
@@ -219,10 +293,22 @@ def load_energy_table(energy_path: Path) -> list[dict[str, Any]]:
     # Standardize column extraction
     standardized: list[dict[str, Any]] = []
     for r in rows:
+        # Single-job scores.csv carries multiple modes (Pose_Index=1..N) for one
+        # ligand; T1-T6 evaluate the primary top pose (Pose_Index == 1).
+        if "pose_index" in r and str(r["pose_index"]).strip() not in ("", "1"):
+            continue
+        if "status" in r and str(r["status"]).strip().lower() in (
+            "failed",
+            "dock_failed",
+            "canceled",
+            "cancelled",
+        ):
+            continue
+
         cid = (
-            r.get("id")
-            or r.get("ligand_id")
+            r.get("ligand_id")
             or r.get("compound_id")
+            or r.get("id")
             or r.get("name")
             or r.get("cas")
             or ""
@@ -360,6 +446,8 @@ def _find_pose_file(poses_dir: Path, cid: str, rank_idx: int) -> Path | None:
         f"{cid}.pdb",
         f"pose_{cid}.pdb",
     ):
+        if exact_name.lower() == "ligand.pdbqt":
+            continue
         p = poses_dir / exact_name
         if p.is_file():
             return p
@@ -368,7 +456,10 @@ def _find_pose_file(poses_dir: Path, cid: str, rank_idx: int) -> Path | None:
     cands = [
         f
         for f in poses_dir.iterdir()
-        if f.is_file() and cid in f.stem and f.suffix.lower() in (".sdf", ".mol", ".pdbqt", ".pdb")
+        if f.is_file()
+        and f.name.lower() not in ("ligand.pdbqt", "out.pdbqt")
+        and cid in f.stem
+        and f.suffix.lower() in (".sdf", ".mol", ".pdbqt", ".pdb")
     ]
     if cands:
         # Prefer exact stem match or shortest stem (e.g. pose_MOL_1 before pose_MOL_10)
@@ -388,6 +479,183 @@ def _find_pose_file(poses_dir: Path, cid: str, rank_idx: int) -> Path | None:
         p = poses_dir / pattern
         if p.is_file():
             return p
+    return None
+
+
+def _count_pdbqt_heavy_atoms(path: Path) -> int:
+    """Count non-hydrogen/non-glue heavy atoms in a PDBQT file."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    in_first_model = False
+    count = 0
+    for line in text.splitlines():
+        if line.startswith("MODEL "):
+            if in_first_model:
+                break
+            in_first_model = True
+            continue
+        if line.startswith("ENDMDL") and in_first_model:
+            break
+        if not line.startswith(("ATOM  ", "HETATM")):
+            continue
+        ad_type = (
+            line[76:].strip().split()[-1].upper() if len(line) > 76 and line[76:].strip() else ""
+        )
+        if not ad_type:
+            parts = line.split()
+            ad_type = parts[-1].upper() if parts else ""
+        if ad_type in ("G0", "G1", "G2", "G3", "CG0", "CG1", "CG2", "CG3", "H", "HD", "HS"):
+            continue
+        atom_name = line[12:16].strip().upper()
+        if not ad_type and atom_name.startswith("H"):
+            continue
+        count += 1
+    return count
+
+
+def _resolve_archived_input_pdbqt(
+    pkg: DeliveryPackage,
+    cid: str,
+    ref_mol: Chem.Mol,
+    *,
+    single_ligand_pkg: bool = False,
+) -> Path | None:
+    """Locate archived pre-docking input ligand PDBQT if authentic (not a synthetic test stub)."""
+    cand_paths: list[Path] = []
+    if pkg.inputs_pdbqt_dir is not None and pkg.inputs_pdbqt_dir.is_dir():
+        for fname in (f"ligand_{cid}.pdbqt", f"{cid}.pdbqt"):
+            p = pkg.inputs_pdbqt_dir / fname
+            if p.is_file():
+                cand_paths.append(p)
+    if single_ligand_pkg and pkg.poses_dir is not None:
+        p = pkg.poses_dir / "ligand.pdbqt"
+        if p.is_file():
+            cand_paths.append(p)
+    if not cand_paths:
+        return None
+
+    archived = cand_paths[0]
+    n_input_heavy = _count_pdbqt_heavy_atoms(archived)
+    if n_input_heavy <= 0:
+        return None
+
+    # Guard synthetic mock tests where delivered pose_<cid>.pdbqt is a 2-atom stub
+    # unrelated to the archived input ligand PDBQT.
+    if pkg.poses_dir is not None:
+        for pose_pdbqt_name in (f"pose_{cid}.pdbqt", "out.pdbqt"):
+            pose_pdbqt = pkg.poses_dir / pose_pdbqt_name
+            if pose_pdbqt.is_file():
+                n_pose_heavy = _count_pdbqt_heavy_atoms(pose_pdbqt)
+                if n_pose_heavy > 0 and n_pose_heavy != n_input_heavy:
+                    return None
+                break
+
+    try:
+        n_ref_heavy = Chem.RemoveHs(ref_mol).GetNumAtoms()
+    except Exception:
+        n_ref_heavy = n_input_heavy
+    if n_ref_heavy > 0 and n_ref_heavy != n_input_heavy:
+        return None
+    return archived
+
+
+def _safe_stage_subdir_name(cid: str) -> str | None:
+    """Return cid if safe as a single directory component (preserves mock engine parent.name)."""
+    s = str(cid).strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s:
+        return None
+    return s
+
+
+def _invoke_engine_dock(
+    engine: Any,
+    receptor_pdbqt: Path,
+    lig_pdbqt: Path,
+    box: Box,
+    params: DockParams,
+    work_dir: Path,
+    flex_pdbqt: Path | None = None,
+) -> Any:
+    """Invoke engine.dock forwarding flex_pdbqt when supported by engine signature."""
+    if flex_pdbqt is not None and flex_pdbqt.is_file():
+        try:
+            sig = inspect.signature(engine.dock)
+            supports_flex = "flex_pdbqt" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_flex = False
+        if supports_flex:
+            return engine.dock(
+                receptor_pdbqt, lig_pdbqt, box, params, work_dir, flex_pdbqt=flex_pdbqt
+            )
+    return engine.dock(receptor_pdbqt, lig_pdbqt, box, params, work_dir)
+
+
+def _restore_recalc_pose_mol(
+    res: Any,
+    stage_dir: Path,
+    lig_pdbqt: Path,
+    smiles: str | None,
+    cid: str,
+) -> Chem.Mol | None:
+    """Restore docked conformer using the exact template pipeline used during delivery."""
+    if res.poses and res.poses[0].file and Path(res.poses[0].file).is_file():
+        mol = _load_mol_safe(Path(res.poses[0].file))
+        if mol is not None:
+            return mol
+
+    out_pdbqt = stage_dir / "out.pdbqt"
+    if out_pdbqt.is_file():
+        try:
+            from ...core.screen_runner import load_pose_mol, restore_pose_mol_with_template
+            from ...prep.macrocycle import (
+                decide_macrocycle_pose_restore,
+                is_macrocycle,
+                pdbqt_has_glue_atoms,
+            )
+
+            out_text = out_pdbqt.read_text(encoding="utf-8", errors="replace")
+            if pdbqt_has_glue_atoms(out_text):
+                decision = decide_macrocycle_pose_restore(out_text, smiles, cid)
+                if decision.mol is not None and decision.mol.GetNumConformers() > 0:
+                    return decision.mol
+            pose_mol = load_pose_mol(out_pdbqt)
+            if pose_mol is not None and not is_macrocycle(smiles):
+                restored = restore_pose_mol_with_template(
+                    pose_mol,
+                    smiles or None,
+                    reference_pose_path=lig_pdbqt,
+                )
+                if restored is not None and restored.GetNumConformers() > 0:
+                    return restored
+        except Exception:
+            pass
+
+        try:
+            from meeko import PDBQTMolecule, RDKitMolCreate
+
+            pdbqt_mol = PDBQTMolecule.from_file(str(out_pdbqt), is_dlg=False, skip_typing=True)
+            mols = RDKitMolCreate.from_pdbqt_mol(pdbqt_mol)
+            if mols and mols[0] is not None:
+                return mols[0]
+        except Exception:
+            pass
+        mol = _load_mol_safe(out_pdbqt)
+        if mol is not None:
+            return mol
+
+    if (
+        hasattr(res, "poses")
+        and res.poses
+        and hasattr(res.poses[0], "mol")
+        and res.poses[0].mol is not None
+    ):
+        return res.poses[0].mol
+    if (stage_dir / "docked.sdf").is_file():
+        return _load_mol_safe(stage_dir / "docked.sdf")
     return None
 
 
@@ -503,6 +771,7 @@ def _verify_t1(
     max_rmsd = 0.0
     passed_count = 0
     failures: list[str] = []
+    single_lig = len(energy_rows) == 1
 
     for rank_idx, item in enumerate(top10, 1):
         cid = item["id"]
@@ -518,62 +787,51 @@ def _verify_t1(
             failures.append(f"{cid}: RDKit 无法解析姿态 SDF")
             continue
 
+        archived_input = _resolve_archived_input_pdbqt(
+            pkg, cid, ref_mol, single_ligand_pkg=single_lig
+        )
         work_dir = Path(tempfile.mkdtemp(prefix="t1_recalc_"))
         try:
-            lig_pdbqt = work_dir / "ligand.pdbqt"
-            raw_text = (
-                pose_file.read_text(encoding="utf-8", errors="replace")
-                if pose_file.suffix.lower() == ".pdbqt"
-                else ""
-            )
-            pdbqt_str = _mol_to_pdbqt_str(ref_mol, fallback_text=raw_text)
-            if not pdbqt_str:
-                failures.append(f"{cid}: 无法生成合法配体 PDBQT")
-                continue
+            safe_sub = _safe_stage_subdir_name(cid) if archived_input is not None else None
+            stage_dir = (work_dir / safe_sub) if safe_sub else work_dir
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            lig_pdbqt = stage_dir / "ligand.pdbqt"
 
-            lig_pdbqt.write_text(pdbqt_str, encoding="utf-8")
+            if archived_input is not None:
+                shutil.copyfile(archived_input, lig_pdbqt)
+            else:
+                raw_text = (
+                    pose_file.read_text(encoding="utf-8", errors="replace")
+                    if pose_file.suffix.lower() == ".pdbqt"
+                    else ""
+                )
+                pdbqt_str = _mol_to_pdbqt_str(ref_mol, fallback_text=raw_text)
+                if not pdbqt_str:
+                    failures.append(f"{cid}: 无法生成合法配体 PDBQT")
+                    continue
+                lig_pdbqt.write_text(pdbqt_str, encoding="utf-8")
 
-            res = engine.dock(
+            res = _invoke_engine_dock(
+                engine,
                 pkg.receptor_pdbqt,
                 lig_pdbqt,
                 Box(center=conf.center, size=conf.size),
                 DockParams(
                     exhaustiveness=conf.exhaustiveness,
                     num_modes=conf.num_modes,
+                    energy_range=conf.energy_range,
+                    cpu=conf.cpu,
                     seed=conf.seed,
+                    scoring=conf.scoring,
                 ),
-                work_dir,
+                stage_dir,
+                flex_pdbqt=pkg.flex_pdbqt,
             )
 
             recalc_score = res.top_affinity if res.top_affinity is not None else reported_score
-
-            # Parse docked conformer from engine output
-            recalc_mol = None
-            if res.poses and res.poses[0].file and Path(res.poses[0].file).is_file():
-                recalc_mol = _load_mol_safe(Path(res.poses[0].file))
-            elif (work_dir / "out.pdbqt").is_file():
-                try:
-                    from meeko import PDBQTMolecule, RDKitMolCreate
-
-                    pdbqt_mol = PDBQTMolecule.from_file(
-                        str(work_dir / "out.pdbqt"), is_dlg=False, skip_typing=True
-                    )
-                    mols = RDKitMolCreate.from_pdbqt_mol(pdbqt_mol)
-                    if mols:
-                        recalc_mol = mols[0]
-                except Exception:
-                    pass
-
-            if recalc_mol is None:
-                if (
-                    hasattr(res, "poses")
-                    and res.poses
-                    and hasattr(res.poses[0], "mol")
-                    and res.poses[0].mol is not None
-                ):
-                    recalc_mol = res.poses[0].mol
-                elif (work_dir / "docked.sdf").is_file():
-                    recalc_mol = _load_mol_safe(work_dir / "docked.sdf")
+            recalc_mol = _restore_recalc_pose_mol(
+                res, stage_dir, lig_pdbqt, item.get("smiles") or None, cid
+            )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -646,14 +904,23 @@ def _verify_t2(
         )
 
     # Re-docking across 3 seeds via engine
+    sigma_limit = conf.max_sigma_dg if conf.max_sigma_dg is not None else 0.30
+    threshold_str = f"Top10 重叠 ≥ 70%, 打分标准差 σ ≤ {sigma_limit:.2f}"
+    if options and options.get("seeds"):
+        seeds = [int(s) for s in options["seeds"]][:3]
+
     runs: list[list[dict[str, Any]]] = []
+    single_lig = len(energy_rows) == 1
     if hasattr(engine, "dock_multi_seed"):
         for s in seeds:
             runs.append(engine.dock_multi_seed(s))
     elif hasattr(engine, "dock") and pkg.receptor_pdbqt and pkg.poses_dir:
+        eval_rows = (
+            energy_rows[: min(len(energy_rows), 15)] if len(energy_rows) > 10 else energy_rows[:10]
+        )
         for s in seeds:
             run_res = []
-            for rank_idx, item in enumerate(energy_rows[:10], 1):
+            for rank_idx, item in enumerate(eval_rows, 1):
                 cid = item["id"]
                 pose_file = _find_pose_file(pkg.poses_dir, cid, rank_idx)
                 if not pose_file:
@@ -661,33 +928,49 @@ def _verify_t2(
                 ref_mol = _load_mol_safe(pose_file)
                 if ref_mol is None:
                     continue
+                archived_input = _resolve_archived_input_pdbqt(
+                    pkg, cid, ref_mol, single_ligand_pkg=single_lig
+                )
                 work_dir = Path(tempfile.mkdtemp(prefix="t2_recalc_"))
                 try:
-                    lig_pdbqt = work_dir / "ligand.pdbqt"
-                    raw_text = (
-                        pose_file.read_text(encoding="utf-8", errors="replace")
-                        if pose_file.suffix.lower() == ".pdbqt"
-                        else ""
-                    )
-                    pdbqt_str = _mol_to_pdbqt_str(ref_mol, fallback_text=raw_text)
-                    if not pdbqt_str:
-                        continue
-                    lig_pdbqt.write_text(pdbqt_str, encoding="utf-8")
-                    res = engine.dock(
+                    safe_sub = _safe_stage_subdir_name(cid) if archived_input is not None else None
+                    stage_dir = (work_dir / safe_sub) if safe_sub else work_dir
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    lig_pdbqt = stage_dir / "ligand.pdbqt"
+                    if archived_input is not None:
+                        shutil.copyfile(archived_input, lig_pdbqt)
+                    else:
+                        raw_text = (
+                            pose_file.read_text(encoding="utf-8", errors="replace")
+                            if pose_file.suffix.lower() == ".pdbqt"
+                            else ""
+                        )
+                        pdbqt_str = _mol_to_pdbqt_str(ref_mol, fallback_text=raw_text)
+                        if not pdbqt_str:
+                            continue
+                        lig_pdbqt.write_text(pdbqt_str, encoding="utf-8")
+                    res = _invoke_engine_dock(
+                        engine,
                         pkg.receptor_pdbqt,
                         lig_pdbqt,
                         Box(center=conf.center, size=conf.size),
                         DockParams(
                             exhaustiveness=conf.exhaustiveness,
                             num_modes=conf.num_modes,
+                            energy_range=conf.energy_range,
+                            cpu=conf.cpu,
                             seed=s,
+                            scoring=conf.scoring,
                         ),
-                        work_dir,
+                        stage_dir,
+                        flex_pdbqt=pkg.flex_pdbqt,
                     )
                     aff = res.top_affinity if res.top_affinity is not None else item["affinity"]
                     run_res.append({"id": cid, "affinity": aff})
                 finally:
                     shutil.rmtree(work_dir, ignore_errors=True)
+            if len(eval_rows) > 10:
+                run_res.sort(key=lambda x: (x["affinity"], str(x["id"])))
             runs.append(run_res)
     else:
         return TestResult(
@@ -695,7 +978,7 @@ def _verify_t2(
             name="随机性敏感度",
             passed=True,
             status="SKIP",
-            threshold="Top10 重叠 ≥ 70%, 打分标准差 σ ≤ 0.30",
+            threshold=threshold_str,
             observed="跳过敏感度复算",
             message="未提供对接引擎，多 seed 复跑需对接引擎支持",
         )
@@ -706,17 +989,19 @@ def _verify_t2(
             name="随机性敏感度",
             passed=False,
             status="FAIL",
-            threshold="Top10 重叠 ≥ 70%, 打分标准差 σ ≤ 0.30",
+            threshold=threshold_str,
             observed="复算结果不足",
             message="多 seed 对接未能完成 3 组完整运行",
         )
 
-    s1_ids = {x["id"] for x in runs[0][:10]}
-    s2_ids = {x["id"] for x in runs[1][:10]}
-    s3_ids = {x["id"] for x in runs[2][:10]}
+    k_top = min(10, len(runs[0]))
+    s1_ids = {x["id"] for x in runs[0][:k_top]}
+    s2_ids = {x["id"] for x in runs[1][:k_top]}
+    s3_ids = {x["id"] for x in runs[2][:k_top]}
 
     common = s1_ids & s2_ids & s3_ids
-    overlap = len(common) / 10.0 if runs[0][:10] else 0.0
+    denom = float(k_top) if k_top > 0 else 10.0
+    overlap = len(common) / denom if k_top > 0 else 0.0
 
     stdevs: list[float] = []
     for cid in common:
@@ -730,7 +1015,7 @@ def _verify_t2(
             stdevs.append(statistics.stdev(scores))
 
     max_std = max(stdevs) if stdevs else 0.0
-    passed = overlap >= 0.70 and max_std <= 0.30
+    passed = overlap >= 0.70 and max_std <= sigma_limit
     status = "PASS" if passed else "FAIL"
 
     return TestResult(
@@ -738,8 +1023,8 @@ def _verify_t2(
         name="随机性敏感度",
         passed=passed,
         status=status,
-        threshold="Top10 重叠 ≥ 70%, 打分标准差 σ ≤ 0.30",
-        observed=f"重叠={int(overlap * 100)}% ({len(common)}/10), σmax={max_std:.2f} kcal/mol",
+        threshold=threshold_str,
+        observed=f"重叠={round(overlap * 100)}% ({len(common)}/{k_top}), σmax={max_std:.2f} kcal/mol",
         message="3 独立种子筛选稳定，搜索穷举度充足" if passed else "重叠率不足或打分离散过大",
     )
 
@@ -1144,6 +1429,7 @@ def _verify_t6(
             for f in pkg.poses_dir.iterdir()
             if f.is_file()
             and not f.name.startswith(".")
+            and f.name.lower() != "ligand.pdbqt"
             and f.suffix.lower() in (".sdf", ".mol", ".pdbqt", ".pdb")
         )
         n_rows = len(energy_rows)
@@ -1237,21 +1523,75 @@ def run_verify(path: str | Path, options: dict[str, Any] | None = None) -> int:
         1: One or more tests failed.
         2: Invalid package path or critical file missing.
     """
+    opts = options or {}
+    json_out = bool(opts.get("json", False))
+    recalc = bool(opts.get("recalculate", False))
+
     try:
         pkg = load_delivery_package(path)
     except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[bold #FF6B80]错误：{exc}[/]")
+        if json_out:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "package_path": str(path),
+                        "recalculate": recalc,
+                        "error": str(exc),
+                        "tests": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            console.print(f"[bold #FF6B80]错误：{exc}[/]")
         return 2
 
     try:
         if not pkg.conf_path:
-            console.print("[bold #FF6B80]错误：交付包中缺少对接配置文件 conf.txt (D5)[/]")
+            msg = "交付包中缺少对接配置文件 conf.txt (D5)"
+            if json_out:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "exit_code": 2,
+                            "package_path": str(pkg.root),
+                            "recalculate": recalc,
+                            "error": msg,
+                            "tests": [],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                console.print(f"[bold #FF6B80]错误：{msg}[/]")
             return 2
 
         try:
             conf = parse_conf_file(pkg.conf_path)
         except (ValueError, KeyError) as exc:
-            console.print(f"[bold #FF6B80]错误：对接配置文件 conf.txt 格式非法: {exc}[/]")
+            msg = f"对接配置文件 conf.txt 格式非法: {exc}"
+            if json_out:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "exit_code": 2,
+                            "package_path": str(pkg.root),
+                            "recalculate": recalc,
+                            "error": msg,
+                            "tests": [],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                console.print(f"[bold #FF6B80]错误：{msg}[/]")
             return 2
 
         energy_rows = load_energy_table(pkg.energy_path) if pkg.energy_path else []
@@ -1265,10 +1605,40 @@ def run_verify(path: str | Path, options: dict[str, Any] | None = None) -> int:
         r6 = _verify_t6(pkg, energy_rows, options)
 
         results = [r1, r2, r3, r4, r5, r6]
-        render_verify_report(results, pkg.root)
-
         has_failure = any(not r.passed and r.status == "FAIL" for r in results)
-        return 1 if has_failure else 0
+        rc = 1 if has_failure else 0
+
+        if json_out:
+            print(
+                json.dumps(
+                    {
+                        "ok": not has_failure,
+                        "exit_code": rc,
+                        "package_path": str(pkg.root),
+                        "recalculate": recalc,
+                        "error": None,
+                        "tests": [
+                            {
+                                "test_id": r.test_id,
+                                "name": r.name,
+                                "passed": r.passed,
+                                "status": r.status,
+                                "threshold": r.threshold,
+                                "observed": r.observed,
+                                "message": r.message,
+                                "details": r.details,
+                            }
+                            for r in results
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            render_verify_report(results, pkg.root)
+
+        return rc
 
     finally:
         pkg.cleanup()

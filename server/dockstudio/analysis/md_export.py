@@ -158,7 +158,9 @@ def check_receptor_for_md(
             cn_dist = math.dist(c_xyz, n_xyz) if (c_xyz is not None and n_xyz is not None) else None
             has_465 = any(m in missing_465.get(ch, set()) for m in range(prev_r + 1, next_r))
             if gap_len > max_internal_gap:
-                long_gaps.append({"chain": ch, "after": prev_r, "next": next_r, "missing_residues": gap_len})
+                long_gaps.append(
+                    {"chain": ch, "after": prev_r, "next": next_r, "missing_residues": gap_len}
+                )
             elif cn_dist is not None and cn_dist > 2.2 and not has_465:
                 unrecorded_breaks.append(
                     {"chain": ch, "after": prev_r, "next": next_r, "cn_dist_A": round(cn_dist, 2)}
@@ -176,10 +178,16 @@ def check_receptor_for_md(
     if membrane_suspected and not membrane_confirmed:
         blockers.append("检测到跨膜/膜蛋白关键词，纯水盒子模拟缺乏脂双层物理环境")
     if long_gaps:
-        g_txt = ", ".join(f"{g['chain']}:{g['after']}-{g['next']}({g['missing_residues']}aa)" for g in long_gaps[:5])
+        g_txt = ", ".join(
+            f"{g['chain']}:{g['after']}-{g['next']}({g['missing_residues']}aa)"
+            for g in long_gaps[:5]
+        )
         blockers.append(f"存在过长内部缺失环 (>{max_internal_gap} 个残基): {g_txt}")
     if unrecorded_breaks:
-        b_txt = ", ".join(f"{b['chain']}:{b['after']}-{b['next']}({b['cn_dist_A']}Å)" for b in unrecorded_breaks[:5])
+        b_txt = ", ".join(
+            f"{b['chain']}:{b['after']}-{b['next']}({b['cn_dist_A']}Å)"
+            for b in unrecorded_breaks[:5]
+        )
         warnings.append(f"检测到无 REMARK 465 记录的主链几何断裂: {b_txt}")
 
     return {
@@ -300,13 +308,9 @@ def check_ligand_for_md(
         problems.append("缺少显式氢（MD 输入必须加氢）")
     if len(Chem.GetMolFrags(mol)) > 1:
         problems.append(f"含 {len(Chem.GetMolFrags(mol))} 个不连通片段（缺环/断键）")
-    bad_elems = sorted(
-        {a.GetSymbol() for a in mol.GetAtoms()} - _OPENFF_ELEMENTS
-    )
+    bad_elems = sorted({a.GetSymbol() for a in mol.GetAtoms()} - _OPENFF_ELEMENTS)
     if bad_elems:
-        problems.append(
-            f"含 OpenFF Sage 力场未覆盖元素 ({', '.join(bad_elems)})，禁止直接导出 MD"
-        )
+        problems.append(f"含 OpenFF Sage 力场未覆盖元素 ({', '.join(bad_elems)})，禁止直接导出 MD")
     if problems:
         return mol, problems
     alerts = gate_pose_bond_lengths(path, gate=gate, label=path.name)
@@ -363,9 +367,7 @@ def export_md_bundle(
         receptor_pdb, chain=chain, membrane_confirmed=membrane_confirmed
     )
     if strict_receptor_gate and not readiness["ready"]:
-        raise DockingError(
-            "MD 受体前置检查未通过: " + "; ".join(readiness["blockers"])
-        )
+        raise DockingError("MD 受体前置检查未通过: " + "; ".join(readiness["blockers"]))
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 

@@ -714,6 +714,9 @@ def test_cli_prep_flags_map_onto_prepare_receptor(tmp_path: Path) -> None:
         "strict_receptor": True,
         "chain": None,
         "keep_metals": "none",
+        "keep_waters": "none",
+        "water_max_bfactor": 40.0,
+        "water_min_hbonds": 2,
     }
 
     explicit = receptor_kwargs_from_args(

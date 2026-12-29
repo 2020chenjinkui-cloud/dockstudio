@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -31,6 +32,280 @@ from ..logging import get_logger
 from ..models import Box, CocrystalLigand, PreparationError, PreparedReceptor
 
 _KEEP_METALS_MODES = frozenset({"none", "auto", "all"})
+
+DEFAULT_WATER_MAX_BFACTOR = 40.0
+DEFAULT_WATER_MIN_HBONDS = 2
+WATER_HBOND_CUTOFF_A = 3.5
+WATER_POCKET_RADIUS_A = 5.0
+_TIP3P_OH_LEN_A = 0.9572
+_TIP3P_HOH_RAD = math.radians(104.52)
+
+
+def _parse_keep_waters_policy(spec: str | None) -> tuple[str, set[tuple[str, str]]]:
+    """Parse ``keep_waters`` into ``(mode, explicit_set)`` failing closed on bad specs."""
+    raw = (spec or "none").strip()
+    if not raw or raw.lower() == "none":
+        return "none", set()
+    low = raw.lower()
+    if low == "pocket":
+        return "pocket", set()
+    if low == "all":
+        return "all", set()
+    explicit: set[tuple[str, str]] = set()
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        m = _RES_SPEC_RE.match(tok)
+        if not m:
+            raise PreparationError(
+                f"未知 --keep-waters 策略或残基格式 {spec!r}；"
+                "支持 none|pocket|all 或逗号分隔的 CHAIN:RESNUM（如 A:324,A:332）"
+            )
+        explicit.add((m.group(1), m.group(2)))
+    if not explicit:
+        raise PreparationError(
+            f"未知 --keep-waters 策略 {spec!r}；支持 none|pocket|all 或 CHAIN:RESNUM"
+        )
+    return "explicit", explicit
+
+
+def _unit_vec(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
+    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if norm < 1e-8 or not math.isfinite(norm):
+        return None
+    return v[0] / norm, v[1] / norm, v[2] / norm
+
+
+def _cross(
+    a: tuple[float, float, float], b: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _place_water_hydrogens(
+    o_xyz: tuple[float, float, float],
+    partner_coords: list[tuple[float, float, float]],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Place two deterministic TIP3P-geometry hydrogens (O-H=0.9572 Å, H-O-H=104.52°)."""
+    u1: tuple[float, float, float] | None = None
+    if partner_coords:
+        u1 = _unit_vec(
+            (
+                partner_coords[0][0] - o_xyz[0],
+                partner_coords[0][1] - o_xyz[1],
+                partner_coords[0][2] - o_xyz[2],
+            )
+        )
+    if u1 is None:
+        u1 = (1.0, 0.0, 0.0)
+
+    # Choose orthogonal in-plane axis toward second partner when available
+    n_vec: tuple[float, float, float] | None = None
+    for p in partner_coords[1:]:
+        cand = _unit_vec((p[0] - o_xyz[0], p[1] - o_xyz[1], p[2] - o_xyz[2]))
+        if cand is not None:
+            n_vec = _unit_vec(_cross(u1, cand))
+            if n_vec is not None:
+                break
+    if n_vec is None:
+        fallback = (0.0, 1.0, 0.0) if abs(u1[1]) < 0.9 else (0.0, 0.0, 1.0)
+        n_vec = _unit_vec(_cross(u1, fallback)) or (0.0, 0.0, 1.0)
+
+    # In-plane perpendicular vector e2 = n x u1
+    e2 = _unit_vec(_cross(n_vec, u1)) or (0.0, 1.0, 0.0)
+    cos_a = math.cos(_TIP3P_HOH_RAD)
+    sin_a = math.sin(_TIP3P_HOH_RAD)
+    u2 = (
+        cos_a * u1[0] + sin_a * e2[0],
+        cos_a * u1[1] + sin_a * e2[1],
+        cos_a * u1[2] + sin_a * e2[2],
+    )
+    h1 = (
+        o_xyz[0] + _TIP3P_OH_LEN_A * u1[0],
+        o_xyz[1] + _TIP3P_OH_LEN_A * u1[1],
+        o_xyz[2] + _TIP3P_OH_LEN_A * u1[2],
+    )
+    h2 = (
+        o_xyz[0] + _TIP3P_OH_LEN_A * u2[0],
+        o_xyz[1] + _TIP3P_OH_LEN_A * u2[1],
+        o_xyz[2] + _TIP3P_OH_LEN_A * u2[2],
+    )
+    return h1, h2
+
+
+def _append_kept_waters_to_pdbqt(
+    pdbqt_path: Path,
+    records: list[_PdbRecord],
+    *,
+    box: Box | None = None,
+    cocrystals: list[CocrystalLigand] | None = None,
+    keep_waters: str = "none",
+    max_bfactor: float = DEFAULT_WATER_MAX_BFACTOR,
+    min_hbonds: int = DEFAULT_WATER_MIN_HBONDS,
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    """Append conserved crystallographic waters (neutral TIP3P OA + 2xHD) to ``receptor.pdbqt``.
+
+    Must be invoked AFTER the protein ``HD == 0`` gate so water hydrogens can
+    never mask an unprotonated protein receptor.
+    """
+    mode, explicit_set = _parse_keep_waters_policy(keep_waters)
+    if mode == "none":
+        return [], [], []
+
+    waters = [
+        r
+        for r in records
+        if r.record == "HETATM" and r.resname in _WATERS and (r.element == "O" or not r.is_hydrogen)
+    ]
+    if not waters:
+        if mode == "explicit":
+            return (
+                [],
+                [],
+                [f"KEEP_WATERS (explicit): 未在受体 PDB 中发现任何结晶水分子 ({keep_waters})"],
+            )
+        return [], [], []
+
+    # Polar protein atoms + metal HETATMs serve as H-bond/coordination partners
+    partners: list[tuple[float, float, float]] = [
+        (r.x, r.y, r.z)
+        for r in records
+        if (r.record == "ATOM" and r.element in {"N", "O", "S"})
+        or (r.record == "HETATM" and (r.resname in METAL_ELEMENTS or r.element in METAL_ELEMENTS))
+    ]
+    # Co-crystal heavy-atom coordinates for pocket proximity when box is absent
+    cocrystal_keys = {(c.resname, c.chain) for c in (cocrystals or [])}
+    cocrystal_coords: list[tuple[float, float, float]] = [
+        (r.x, r.y, r.z)
+        for r in records
+        if r.record == "HETATM" and not r.is_hydrogen and (r.resname, r.chain) in cocrystal_keys
+    ]
+
+    kept_lines: list[str] = []
+    kept_labels: list[str] = []
+    kept_meta: list[dict[str, Any]] = []
+    warns: list[str] = []
+    matched_explicit: set[tuple[str, str]] = set()
+
+    existing_text = pdbqt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if existing_text and existing_text[-1].strip() == "END":
+        body = existing_text[:-1]
+        trailing_end = ["END"]
+    else:
+        body = existing_text
+        trailing_end = []
+
+    serial = 90001
+    for ln in reversed(body):
+        if ln.startswith(("ATOM  ", "HETATM")) and len(ln) >= 11:
+            try:
+                serial = max(serial, int(ln[6:11].strip()) + 1)
+                break
+            except ValueError:
+                pass
+
+    max_b = float(max_bfactor)
+    min_hb = max(0, int(min_hbonds))
+
+    for r in waters:
+        res_id = f"{r.resseq}{r.icode}"
+        o_xyz = (r.x, r.y, r.z)
+
+        near_partners = sorted(
+            (
+                (math.dist(o_xyz, p), p)
+                for p in partners
+                if math.dist(o_xyz, p) <= WATER_HBOND_CUTOFF_A
+            ),
+            key=lambda item: item[0],
+        )
+        n_hb = len(near_partners)
+        bfac = r.bfactor
+
+        keep_it = False
+        if mode == "explicit":
+            key_pair = (r.chain, res_id)
+            if key_pair in explicit_set:
+                keep_it = True
+                matched_explicit.add(key_pair)
+        elif mode == "all":
+            keep_it = bfac is None or not math.isfinite(max_b) or bfac <= max_b
+        elif mode == "pocket":
+            in_pocket = True
+            if box is not None:
+                cx, cy, cz = box.center
+                hx, hy, hz = (
+                    box.size[0] / 2.0 + 2.0,
+                    box.size[1] / 2.0 + 2.0,
+                    box.size[2] / 2.0 + 2.0,
+                )
+                in_pocket = abs(r.x - cx) <= hx and abs(r.y - cy) <= hy and abs(r.z - cz) <= hz
+            elif cocrystal_coords:
+                in_pocket = any(
+                    math.dist(o_xyz, cc) <= WATER_POCKET_RADIUS_A for cc in cocrystal_coords
+                )
+            bfac_ok = bfac is None or not math.isfinite(max_b) or bfac <= max_b
+            keep_it = in_pocket and bfac_ok and (n_hb >= min_hb)
+
+        if not keep_it:
+            continue
+
+        h1, h2 = _place_water_hydrogens(o_xyz, [p for _, p in near_partners[:2]])
+        chain_ch = " " if r.chain == "_" else r.chain[:1]
+        occ_val = r.occupancy if r.occupancy is not None else 1.0
+        b_val = bfac if bfac is not None else 0.0
+        try:
+            rnum_int = int(r.resseq)
+        except ValueError:
+            rnum_int = 1
+        icode_ch = r.icode[:1] if r.icode else " "
+
+        for atom_name, xyz, charge, ad4_type in (
+            (" O  ", o_xyz, -0.834, "OA"),
+            (" H1 ", h1, 0.417, "HD"),
+            (" H2 ", h2, 0.417, "HD"),
+        ):
+            base = (
+                f"HETATM{serial % 100000:5d} {atom_name} HOH {chain_ch}{rnum_int:4d}{icode_ch}   "
+                f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}{occ_val:6.2f}{b_val:6.2f}"
+            ).ljust(66)
+            kept_lines.append(f"{base}    {charge:+6.3f} {ad4_type:<2}")
+            serial += 1
+
+        b_str = f"{bfac:.2f}" if bfac is not None else "NA"
+        lbl = f"HOH {r.chain} {res_id} (B={b_str}, hbonds={n_hb})"
+        kept_labels.append(lbl)
+        kept_meta.append(
+            {
+                "label": lbl,
+                "chain": r.chain,
+                "resseq": res_id,
+                "xyz": [round(r.x, 3), round(r.y, 3), round(r.z, 3)],
+                "bfactor": round(bfac, 2) if bfac is not None else None,
+                "n_hbonds": n_hb,
+            }
+        )
+
+    if mode == "explicit":
+        missing = sorted(explicit_set - matched_explicit)
+        if missing:
+            warns.append(
+                f"KEEP_WATERS (explicit): 以下指定结晶水未在 PDB 中找到: "
+                f"{', '.join(f'{c}:{n}' for c, n in missing)}"
+            )
+
+    if kept_lines:
+        pdbqt_path.write_text(
+            "\n".join(body + kept_lines + trailing_end) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    return kept_labels, kept_meta, warns
 
 
 def _ad4_metal_type(element: str) -> str:
@@ -216,6 +491,13 @@ class _PdbRecord:
             )
         except ValueError:
             self.occupancy = None
+        # PDB cols 61-66; temperature factor (B-factor) used by --keep-waters
+        try:
+            self.bfactor: float | None = (
+                float(line[60:66]) if len(line) >= 66 and line[60:66].strip() else None
+            )
+        except ValueError:
+            self.bfactor = None
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -979,6 +1261,9 @@ def prepare_receptor(
     strict_receptor: bool = True,
     chain: str | None = None,
     keep_metals: str = "none",
+    keep_waters: str = "none",
+    water_max_bfactor: float = DEFAULT_WATER_MAX_BFACTOR,
+    water_min_hbonds: int = DEFAULT_WATER_MIN_HBONDS,
 ) -> PreparedReceptor:
     """Prepare an uploaded PDB receptor: clean, protonate, write PDBQT.
 
@@ -1013,6 +1298,8 @@ def prepare_receptor(
     keep_metals_mode = (keep_metals or "none").strip().lower()
     if keep_metals_mode not in _KEEP_METALS_MODES:
         raise PreparationError(f"未知 --keep-metals 策略 {keep_metals!r}；仅支持 none|auto|all")
+    # Fail closed on malformed --keep-waters spec before writing anything
+    water_policy_mode, _ = _parse_keep_waters_policy(keep_waters)
 
     warnings: list[str] = []
     receptor_id = _short_id()
@@ -1378,6 +1665,27 @@ def prepare_receptor(
             f"KEEP_METALS ({keep_metals_mode}): 已在 receptor.pdbqt 中保留金属离子 {', '.join(kept_metals)}",
         )
         cofactor_profile["kept_metals"] = kept_metals
+
+    kept_waters, kept_waters_meta, water_warnings = _append_kept_waters_to_pdbqt(
+        pdbqt_path,
+        records,
+        box=box,
+        cocrystals=cocrystals,
+        keep_waters=keep_waters,
+        max_bfactor=water_max_bfactor,
+        min_hbonds=water_min_hbonds,
+    )
+    warnings.extend(water_warnings)
+    if kept_waters:
+        warnings.insert(
+            0,
+            f"KEEP_WATERS ({water_policy_mode}): 已在 receptor.pdbqt 中保留 {len(kept_waters)} 个保守结构水 "
+            f"(neutral TIP3P OA+2xHD): {', '.join(kept_waters[:6])}"
+            + (f" ... (+{len(kept_waters) - 6})" if len(kept_waters) > 6 else ""),
+        )
+    cofactor_profile["keep_waters"] = keep_waters
+    cofactor_profile["kept_waters"] = kept_waters_meta
+    if kept_metals or kept_waters or water_policy_mode != "none":
         (rec_dir / "receptor_cofactors.json").write_text(
             json.dumps(cofactor_profile, indent=2, ensure_ascii=False),
             encoding="utf-8",
@@ -1395,6 +1703,7 @@ def prepare_receptor(
         n_polar_h=n_hd,
         chain_selected=chain.strip() if chain else None,
         his_states_source=his_source,
+        kept_waters=kept_waters,
     )
 
 

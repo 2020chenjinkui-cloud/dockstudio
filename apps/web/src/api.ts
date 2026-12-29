@@ -496,10 +496,18 @@ export async function getCrystalRmsd(jid: string, poseIndex: number): Promise<Cr
   return req<CrystalRmsd>(`/api/jobs/${jid}/crystal_rmsd?pose_index=${poseIndex}`);
 }
 
-// ---- 溯源 ----
+// ---- 溯源与完整数据包交付 ----
 
 export function auditZipUrl(jid: string): string {
   return apiUrl(`/api/jobs/${jid}/audit.zip`);
+}
+
+export function jobDeliveryZipUrl(jid: string): string {
+  return apiUrl(`/api/jobs/${jid}/delivery.zip`);
+}
+
+export function batchDeliveryZipUrl(bid: string, topN = 20): string {
+  return apiUrl(`/api/batches/${bid}/delivery.zip?top_n=${topN}`);
 }
 
 export function projectEventsUrl(pid: string): string {

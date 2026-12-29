@@ -131,9 +131,7 @@ class LigandQCProfile(BaseModel):
     murcko_scaffold: str = ""
     is_glycoside: bool = False
     parent_glycoside_id: str | None = None
-    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = (
-        "original"
-    )
+    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = "original"
     min_energy_kcal: float | None = None
     pains_alerts: list[str] = Field(default_factory=list)
     tcm_warnings: list[str] = Field(default_factory=list)
@@ -222,9 +220,7 @@ class PreparedLigand(BaseModel):
     name: str | None = None
     qc_profile: LigandQCProfile | None = None
     min_energy_kcal: float | None = None
-    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = (
-        "original"
-    )
+    derivative_type: Literal["original", "aglycone", "stereoisomer", "ring_conformer"] = "original"
     parent_id: str | None = None
     #: Every parent this derivative came from, in discovery order (P0b-7).  A
     #: shared aglycone hydrolysed from two different glycosides keeps both, so
@@ -276,6 +272,9 @@ class PreparedReceptor(BaseModel):
     #: Chain kept by ``--chain`` (``None`` = every chain retained).  Provenance only:
     #: ``chains`` above is always the truth about what ended up in the PDBQT.
     chain_selected: str | None = None
+    #: Conserved crystallographic water molecules retained in ``receptor.pdbqt``
+    #: when ``keep_waters`` is enabled (e.g. ``["HOH A 324 (B=21.55, hbonds=3)"]``).
+    kept_waters: list[str] = Field(default_factory=list)
 
 
 class PreparedLibrary(BaseModel):
@@ -1110,6 +1109,13 @@ class ScreeningConfig(BaseModel):
     #: post-processing step (that would leave a silent residue when the unlink
     #: fails and would delete a product the checkpoint already paid for).
     report_all: bool = True
+    #: Intermediate scratch directory governance (Direction 5):
+    #: ``"compact"`` (default) streams intermediate Tier-1/Tier-2 ``MODEL 1`` PDBQT
+    #: poses into ``intermediate_poses.jsonl.gz`` and removes scratch subdirectories
+    #: to eliminate ExFAT/NFS small-file inode storms; ``"keep"`` preserves all raw
+    #: ``tier1/``, ``tier2/``, ``tier3/``, ``docking/`` directories; ``"purge"``
+    #: deletes intermediate scratch directories without writing the gzip archive.
+    scratch_policy: Literal["compact", "keep", "purge"] = "compact"
 
     # --- Strain tiering resolution (P1-9) ---------------------------------
     @model_validator(mode="after")

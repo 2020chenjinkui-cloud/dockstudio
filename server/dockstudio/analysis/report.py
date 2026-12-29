@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -117,11 +118,21 @@ def find_3dmol_bundle() -> Path | None:
     env_path = os.environ.get("DOCKSTUDIO_3DMOL_JS")
     if env_path and Path(env_path).is_file():
         return Path(env_path)
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "resources" / "js" / "3Dmol-min.js")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "resources" / "js" / "3Dmol-min.js")
+        candidates.append(exe_dir / "_internal" / "resources" / "js" / "3Dmol-min.js")
     repo_root = Path(__file__).resolve().parents[3]
-    candidates = [
-        repo_root / "resources" / "js" / "3Dmol-min.js",
-        repo_root / "apps" / "web" / "node_modules" / "3dmol" / "build" / "3Dmol-min.js",
-    ]
+    candidates.extend(
+        [
+            repo_root / "resources" / "js" / "3Dmol-min.js",
+            repo_root / "apps" / "web" / "node_modules" / "3dmol" / "build" / "3Dmol-min.js",
+        ]
+    )
     for path in candidates:
         if path.is_file():
             return path
@@ -231,7 +242,7 @@ def generate_report(
     crystal_reference: str | None = None,
     crystal_rmsd_series: dict[int, CrystalPoseRmsd] | None = None,
     *,
-    offline_3dmol: bool = False,
+    offline_3dmol: bool = True,
 ) -> str:
     """Render a self-contained HTML report (structures inlined as text).
 
@@ -556,9 +567,7 @@ def _parse_conf_txt(run_dir: Path, rows: list[dict[str, str]]) -> dict[str, Any]
                 if key in seen_anchors:
                     continue
                 seen_anchors.add(key)
-                anchors.append(
-                    {"resi": h["resi"], "chain": ch, "label": h["label"], "roles": []}
-                )
+                anchors.append({"resi": h["resi"], "chain": ch, "label": h["label"], "roles": []})
                 if len(anchors) >= 8:
                     break
             if len(anchors) >= 8:
@@ -633,12 +642,20 @@ def _load_cross_val_map(run_dir: Path, cross_val_csv: Path | None) -> dict[str, 
         for r in reader:
             item: dict[str, Any] = {
                 "secondary_label": sec_label,
-                "secondary_affinity": (r.get(f"{sec_label}.affinity") or "").strip() if sec_label else "",
+                "secondary_affinity": (r.get(f"{sec_label}.affinity") or "").strip()
+                if sec_label
+                else "",
                 "secondary_cnn": (r.get(f"{sec_label}.cnn") or "").strip() if sec_label else "",
-                "secondary_anchor": (r.get(f"{sec_label}.anchor") or "").strip() if sec_label else "",
-                "secondary_hb": (r.get(f"{sec_label}.plip_anchor_hb") or "").strip() if sec_label else "",
+                "secondary_anchor": (r.get(f"{sec_label}.anchor") or "").strip()
+                if sec_label
+                else "",
+                "secondary_hb": (r.get(f"{sec_label}.plip_anchor_hb") or "").strip()
+                if sec_label
+                else "",
                 "secondary_motif": (r.get(f"{sec_label}.motif") or "").strip() if sec_label else "",
-                "secondary_ecr_rank": (r.get(f"{sec_label}.ecr_rank") or "").strip() if sec_label else "",
+                "secondary_ecr_rank": (r.get(f"{sec_label}.ecr_rank") or "").strip()
+                if sec_label
+                else "",
                 "affinity_spread": (r.get("affinity_spread") or "").strip(),
                 "affinity_mean_cv": (r.get("affinity_mean") or "").strip(),
                 "consistent": (r.get("consistent") or "").strip(),
@@ -694,7 +711,9 @@ def _extract_boltz_dict(r: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def _parse_pdb_ca_refs(rec_text: str) -> tuple[list[tuple[float, float, float]], dict[int, tuple[float, float, float]]]:
+def _parse_pdb_ca_refs(
+    rec_text: str,
+) -> tuple[list[tuple[float, float, float]], dict[int, tuple[float, float, float]]]:
     ca_list: list[tuple[float, float, float]] = []
     ca_by_resi: dict[int, tuple[float, float, float]] = {}
     for line in rec_text.splitlines():
@@ -761,19 +780,25 @@ def _extract_aligned_boltz_ligand_pdb(
                 i += 1
             if loop_cols:
                 cols = {name: idx for idx, name in enumerate(loop_cols)}
-                ch_idx = cols.get("_atom_site.auth_asym_id", cols.get("_atom_site.label_asym_id", 6))
-                at_idx = cols.get("_atom_site.label_atom_id", cols.get("_atom_site.auth_atom_id", 3))
+                ch_idx = cols.get(
+                    "_atom_site.auth_asym_id", cols.get("_atom_site.label_asym_id", 6)
+                )
+                at_idx = cols.get(
+                    "_atom_site.label_atom_id", cols.get("_atom_site.auth_atom_id", 3)
+                )
                 el_idx = cols.get("_atom_site.type_symbol", 2)
                 seq_idx = cols.get("_atom_site.auth_seq_id", cols.get("_atom_site.label_seq_id"))
                 grp_idx = cols.get("_atom_site.group_PDB", 0)
-                comp_idx = cols.get("_atom_site.label_comp_id", cols.get("_atom_site.auth_comp_id", 5))
+                comp_idx = cols.get(
+                    "_atom_site.label_comp_id", cols.get("_atom_site.auth_comp_id", 5)
+                )
                 x_idx = cols.get("_atom_site.Cartn_x")
                 y_idx = cols.get("_atom_site.Cartn_y")
                 z_idx = cols.get("_atom_site.Cartn_z")
                 if x_idx is not None and y_idx is not None and z_idx is not None:
                     while i < n_lines:
                         ln = lines[i].strip()
-                        if not ln or ln.startswith("#") or ln == "loop_" or ln.startswith("_"):
+                        if not ln or ln == "loop_" or ln.startswith(("#", "_")):
                             break
                         parts = ln.split()
                         if len(parts) >= len(loop_cols):
@@ -783,7 +808,11 @@ def _extract_aligned_boltz_ligand_pdb(
                             grp = parts[grp_idx]
                             comp = parts[comp_idx].strip('"')
                             try:
-                                xyz = (float(parts[x_idx]), float(parts[y_idx]), float(parts[z_idx]))
+                                xyz = (
+                                    float(parts[x_idx]),
+                                    float(parts[y_idx]),
+                                    float(parts[z_idx]),
+                                )
                             except ValueError:
                                 i += 1
                                 continue
@@ -795,7 +824,10 @@ def _extract_aligned_boltz_ligand_pdb(
                                     seq_num = None
                             if chain == "A" and atom_name == "CA":
                                 cif_ca.append((seq_num, xyz))
-                            elif (chain == "L" or (grp == "HETATM" and comp not in ("HOH", "WAT", "MG", "ZN"))) and elem not in ("H", "D"):
+                            elif (
+                                chain == "L"
+                                or (grp == "HETATM" and comp not in ("HOH", "WAT", "MG", "ZN"))
+                            ) and elem not in ("H", "D"):
                                 lig_atoms.append((atom_name[:4], elem[:2], xyz))
                         i += 1
                     continue
@@ -892,6 +924,11 @@ def _read_viewer_asset(name: str) -> str:
 
         return files("dockstudio.analysis").joinpath(rel).read_text(encoding="utf-8")
     except Exception:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            frozen_path = Path(meipass) / "dockstudio" / "analysis" / "report_assets" / name
+            if frozen_path.is_file():
+                return frozen_path.read_text(encoding="utf-8")
         path = _VIEWER_ASSET_DIR / name
         if not path.is_file():
             expected = ", ".join(str(_VIEWER_ASSET_DIR / n) for n in _VIEWER_ASSET_FILES)
@@ -915,7 +952,6 @@ def _viewer_template() -> str:
         if html.count(token) != 1:
             raise ValueError(f"viewer.html must contain exactly one {token}")
     return html.replace("__VIEWER_CSS__", css, 1).replace("__VIEWER_JS__", js, 1)
-
 
 
 _MOL2D_W = 280
@@ -1309,7 +1345,8 @@ def build_offline_review_bundle(
 
     mol2d_css = mol2d.css() if mol2d is not None else ""
     html_doc = (
-        _viewer_template().replace("__PAGE_TITLE__", _esc(f"DockStudio 离线 3D 审阅工作台 — {root.name}"))
+        _viewer_template()
+        .replace("__PAGE_TITLE__", _esc(f"DockStudio 离线 3D 审阅工作台 — {root.name}"))
         .replace("__THREEDMOL_TAG__", script_tag)
         .replace("__HEADER_TITLE__", _esc(f"{root.name} · 候选分子三维复核"))
         .replace("__HEADER_SUB__", _esc(" · ".join(sub_parts)))

@@ -47,6 +47,13 @@
 - **`dockstudio audit` CLI** 检查复核审计包 —— 方便 agent / 脚本自动化审计
 - 依赖上界锁定（如 `rdkit<2026.4`），保证跨环境可复现
 
+### v2.2.0 核心新增
+- **双轨离线结果交付包（`delivery-*.zip`）**：自包含离线 3Dmol.js 审阅报告（`scripts/backend*.spec` 打包离线资源）、`tables/`、`raw/` 完整原始结构与机器可读 `manifest.json`
+- **Agent / MCP 生态与实时遥测**：零依赖原生 JSON-RPC 2.0 MCP Server（`dockstudio mcp`，**16 个工具**，含异步 `*_start`、`dockstudio_task_status`、`dockstudio_task_cancel`）、`live_telemetry.json`、`--jsonl-events`、`--fail-fast-on-anomaly`、`dockstudio inspect` 与 `agent_manifest.json`
+- **主动学习漏斗筛选（`dockstudio al-screen`）**：纯 2D 惰性加载与按需 3D 制备、`TanimotoKernelGP` 精确核高斯过程代理模型（`--surrogate auto|tanimoto_gp|ridge`）、`--target affinity|sile|penalized` 与 `--resume` 断点续跑
+- **保守口袋结晶水（`prep --keep-waters`）与多构象系综筛选（`dockstudio ensemble-screen`）**：支持 `none|pocket|all|CHAIN:RESNUM` 保留中性 TIP3P 水、12 Å 口袋局部 Cα Kabsch 盒子自动映射、共享配体库准备与 Boltzmann 自由能融合（log-sum-exp）
+- **3D 正交精修与存算压缩**：`dockstudio refine`、真实 OpenMM-OBC2 诚实回退、中间构象拼接 gzip 归档（`--scratch-policy compact|keep|purge`）、`verify --recalculate` T1/T2 闭环、跨平台 `spawn` Stage-2 并发池及 `core/screen_runner.py` 5 模块解耦重构
+
 ### 输入数据从哪来
 - 应用内**输入格式规范指引卡**：合法的受体 PDB / 配体 SDF / SMILES 长什么样
 - 来源向导直达 **RCSB PDB**、**PubChem**、**ZINC**，含一步步下载指引
@@ -117,7 +124,7 @@ docs/        开发文档：API 契约、审计包规范、SDK、部署、AI age
 
 ## 测试与质控
 
-- **123 个后端测试**（pytest，含真实 Vina 端到端）+ ruff 静态检查
+- **1,248 个后端测试**（pytest，88 个文件，24 skipped，含真实 Vina 端到端）+ ruff 静态检查/格式化
 - **98 个前端测试**
 - **10 个共晶靶点金标准重对接回归**（自托管 CI 每周自动跑）
 - 安装包实测：Windows NSIS 静默安装、Linux 实体机 DEB/AppImage 安装验证

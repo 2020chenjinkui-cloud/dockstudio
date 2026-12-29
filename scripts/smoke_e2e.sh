@@ -88,11 +88,24 @@ EOF
 )
 
 echo "$RESULT" | $PY -c "
-import json, sys
+import hashlib, json, os, subprocess, sys, zipfile
 r = json.load(sys.stdin)
 poses = r['poses']
 assert len(poses) >= 3, f'too few poses: {len(poses)}'
 top = poses[0]['affinity']
 assert -14.0 <= top <= -6.0, f'top affinity out of range: {top}'
-print(f'[smoke] PASS  poses={len(poses)}  top_affinity={top} kcal/mol')
+job_id = r.get('job_id')
+if job_id:
+    zip_path = os.path.join(os.environ['DOCKSTUDIO_DATA_DIR'], 'delivery.zip')
+    dl = subprocess.run(['curl', '-sf', '-o', zip_path, f'$BASE/api/jobs/{job_id}/delivery.zip'])
+    assert dl.returncode == 0 and os.path.isfile(zip_path), 'delivery.zip download failed'
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        names = set(zf.namelist())
+        assert {'manifest.json', 'README.md', 'report/report.html', 'tables/scores.csv', 'raw/conf.txt'} <= names
+        manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+        assert manifest.get('offline_3dmol_inlined') is True, '3Dmol.js must be inlined in bundled delivery.zip'
+        for entry in manifest.get('files', []):
+            digest = hashlib.sha256(zf.read(entry['path'])).hexdigest()
+            assert digest == entry['sha256'], f'SHA256 mismatch for {entry[\"path\"]}'
+print(f'[smoke] PASS  poses={len(poses)}  top_affinity={top} kcal/mol  delivery_zip=OK')
 "

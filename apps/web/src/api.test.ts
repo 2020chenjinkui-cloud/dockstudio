@@ -295,11 +295,20 @@ describe('api v0.6', () => {
       .fn()
       .mockResolvedValue(jsonResponse({ pose_index: 2, rmsd: 1.4, reference: 'x' }));
     vi.stubGlobal('fetch', spy);
-    const { getCrystalRmsd, auditZipUrl, projectEventsUrl } = await import('./api');
+    const {
+      getCrystalRmsd,
+      auditZipUrl,
+      jobDeliveryZipUrl,
+      batchDeliveryZipUrl,
+      projectEventsUrl,
+    } = await import('./api');
     await getCrystalRmsd('j1', 2);
     const [url] = spy.mock.calls[0] as [string];
     expect(url).toBe('/api/jobs/j1/crystal_rmsd?pose_index=2');
     expect(auditZipUrl('j1')).toBe('/api/jobs/j1/audit.zip');
+    expect(jobDeliveryZipUrl('j1')).toBe('/api/jobs/j1/delivery.zip');
+    expect(batchDeliveryZipUrl('b1')).toBe('/api/batches/b1/delivery.zip?top_n=20');
+    expect(batchDeliveryZipUrl('b1', 50)).toBe('/api/batches/b1/delivery.zip?top_n=50');
     expect(projectEventsUrl('p1')).toBe('/api/projects/p1/events.jsonl');
   });
 });

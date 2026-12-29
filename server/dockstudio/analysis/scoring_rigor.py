@@ -995,11 +995,67 @@ def _evaluate_obc2_strain(
     affinity: float = 0.0,
     high_strain_threshold: float = 8.0,
 ) -> tuple[float, float, bool]:
-    """OBC2 implicit-solvent strain entrypoint (delegates cleanly when absent)."""
-    return compute_internal_strain_energy(
-        docked_mol,
-        global_min_energy=global_min_energy,
-        affinity=affinity,
+    """Real OpenMM GBSA-OBC2 implicit-solvent conformational strain evaluator.
+
+    Computes both the docked conformer single-point energy and a free-minimized
+    reference energy using the *same* OpenMM/SMIRNOFF + OBC2 force field so the
+    energy difference ΔE_strain is physically self-consistent.  Raises on any
+    parameterization or simulation failure so callers never silently label a
+    vacuum RDKit fallback as ``openmm_obc2``.
+    """
+    _ = global_min_energy  # never mix an external vacuum MMFF baseline with OpenMM OBC2
+    if docked_mol is None or docked_mol.GetNumConformers() == 0:
+        raise ValueError("OBC2 strain requires a 3D conformer")
+
+    import openmm
+    from openff.toolkit import Molecule as OffMolecule
+    from openmm import app, unit
+    from openmmforcefields.generators import SMIRNOFFTemplateGenerator
+
+    work = _prepare_mol_for_force_field(docked_mol)
+    if work is None or work.GetNumConformers() == 0:
+        raise ValueError("Failed to prepare ligand hydrogens/topology for OpenMM OBC2")
+
+    off_mol = OffMolecule.from_rdkit(work, allow_undefined_stereo=True)
+    smirnoff = SMIRNOFFTemplateGenerator(molecules=[off_mol])
+    ff = app.ForceField("implicit/obc2.xml")
+    ff.registerTemplateGenerator(smirnoff.generator)
+
+    topology = off_mol.to_topology().to_openmm()
+    positions = np.asarray(work.GetConformer().GetPositions(), dtype=float) * unit.angstrom
+    system = ff.createSystem(
+        topology,
+        nonbondedMethod=app.NoCutoff,
+        constraints=None,
+    )
+    integrator = openmm.VerletIntegrator(0.001 * unit.picoseconds)
+    platform = openmm.Platform.getPlatformByName("Reference")
+    context = openmm.Context(system, integrator, platform)
+    try:
+        context.setPositions(positions)
+        e_docked = float(
+            context.getState(getEnergy=True)
+            .getPotentialEnergy()
+            .value_in_unit(unit.kilocalories_per_mole)
+        )
+        openmm.LocalEnergyMinimizer.minimize(context, maxIterations=250)
+        e_min = float(
+            context.getState(getEnergy=True)
+            .getPotentialEnergy()
+            .value_in_unit(unit.kilocalories_per_mole)
+        )
+    finally:
+        del context, integrator
+
+    if not (math.isfinite(e_docked) and math.isfinite(e_min)):
+        raise RuntimeError(
+            f"OpenMM OBC2 returned non-finite energies: docked={e_docked}, min={e_min}"
+        )
+    e_min = min(e_min, e_docked)
+    return compute_internal_strain_energy_penalty(
+        docked_energy=e_docked,
+        global_min_energy=e_min,
+        raw_affinity=float(affinity),
         high_strain_threshold=high_strain_threshold,
     )
 
@@ -1039,6 +1095,14 @@ def evaluate_solvent_strain(
             return strain_e, corr_aff, is_high, STRAIN_METHOD_OBC2, False
         except Exception as exc:
             _log.warning("OBC2 strain evaluation failed, falling back to soft: %s", exc)
+            from ..degradation import LEDGER
+
+            LEDGER.record(
+                "OBC2_STRAIN_FALLBACK",
+                f"OpenMM OBC2 隐式溶剂应变计算失败，降级为 soft 模式: {type(exc).__name__}: {exc}",
+                origin="analysis.scoring_rigor.evaluate_solvent_strain",
+                affects_science=True,
+            )
 
     # Soft mode (explicit `--strain-solvent soft` or automatic fallback from `obc2`).
     strain_e, corr_aff, is_high = compute_internal_strain_energy(
@@ -1139,9 +1203,7 @@ def evaluate_multiseed_convergence(
     std_aff = float(np.std(affinities, ddof=1)) if len(affinities) > 1 else 0.0
     valid_poses = [p for p in poses if p is not None and p.GetNumConformers() > 0]
     distinct_seeds = (
-        len({int(s) for s in seeds if s is not None})
-        if seeds is not None
-        else len(valid_poses)
+        len({int(s) for s in seeds if s is not None}) if seeds is not None else len(valid_poses)
     )
     req = max(2, int(min_distinct_seeds))
     rmsds = _pairwise_heavy_rmsds(valid_poses, in_place=in_place) if len(valid_poses) >= 2 else []
@@ -1149,9 +1211,7 @@ def evaluate_multiseed_convergence(
     max_rmsd = float(max(rmsds)) if rmsds else 0.0
     expected_pairs = req * (req - 1) // 2
     seeds_complete = (
-        len(valid_poses) >= req
-        and distinct_seeds >= req
-        and len(rmsds) >= expected_pairs
+        len(valid_poses) >= req and distinct_seeds >= req and len(rmsds) >= expected_pairs
     )
     reason = "ok"
     if not math.isfinite(mean_aff) or not math.isfinite(std_aff):
@@ -1227,9 +1287,7 @@ def compute_multiseed_convergence(
     if seeds is not None or min_distinct_seeds is not None:
         req = max(2, int(min_distinct_seeds or 2))
         distinct_seeds = (
-            len({int(s) for s in seeds if s is not None})
-            if seeds is not None
-            else len(valid_poses)
+            len({int(s) for s in seeds if s is not None}) if seeds is not None else len(valid_poses)
         )
         if len(valid_poses) < req or distinct_seeds < req:
             return round(mean_aff, 4), round(std_aff, 4), 0.0, False

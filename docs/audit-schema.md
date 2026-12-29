@@ -182,7 +182,7 @@ audit.zip
 n_raw - (n_desalt_fail + n_dedup + n_chiral_fail + n_prep_fail + n_prep_timeout) == n_ready
 ```
 
-- 仅在 POSIX 且 `prep_workers > 1` 时启用 fork watchdog；`prep_workers <= 1` 或无 fork 时走串行路径，`stage2_watchdog=false`。
+- `prep_workers > 1` 时默认启用跨平台线程安全 **`spawn` 子进程池看门狗**（`python -m dockstudio.prep.stage2_worker`，捕获真实 `stdout.buffer` 并将文本 `stdout` 重定向至 `stderr`，macOS/Linux/Windows 均适用，避免多线程进程 `os.fork()` 死锁）；仅在 POSIX 且显式设置 `DOCKSTUDIO_STAGE2_MODE=fork` 或测试 monkeypatch `_stage2_embed`/`_write_frame` 时走旧 `fork` 路径。`prep_workers <= 1` 时走串行路径，`stage2_watchdog=false`。
 - `prep_timeout_seconds <= 0` 关闭 deadline，日志必须明确告警，不能把关闭超时当成保护生效。
 - 超时子进程被杀死并回收；部分帧、EOF、崩溃都不能让父进程永久阻塞，也不能被算作成功结果。
 - 库级 `funnel.csv` 写入 `prep_timeout,<count>`，`verify` T5 将该桶计入总损失。
@@ -655,3 +655,38 @@ P0a-3 口径（6,489 行实测，剔除正亲和力后 `n_valid=6287`）：单�
 **P1 各任务的细节章节**：导出层与双轨排名见 §6.1；`eliminated_by` 与 tier-1 双轨见 §6.2 / §6.3 及 §5.4；张力分层见 §5.11；搜索深度见 §5.12；PLIP 与 typed 锚点见 §5.13；ECR / PAINS-Clean / 覆盖度见 §5.14。
 
 **验收清单（P1 追加第 15 条）**：`screening_results.csv` 35 列且前 26 列逐字不变、BOM+QUOTE_ALL 可回读、`Rank` 与 `Rank_By_*` 语义不混；`tier1_cutoff` 可写而 `tier1_sile` 可读不可写；cap 绑定时 P0 存活者零丢失；`veto` 与 P0 逐位相同、`penalty` 的 SILE 确实吃 `affinity_corrected`；`tier1_exhaustiveness` 写入 `conf.txt` 且不改写 `exhaustiveness=8`；typed 锚点解析期报错、PLIP 降级四列为空；ECR 权重归一化与 sigma 默认规则；`PAINS_Clean` 三态与 clean 代表三情形；`Flag` 列 5%/30 边界。全部有测试或日志证据。
+
+---
+
+## 七、科研级复现闭合与中间小文件风暴治理扩展（Direction 1 & Direction 5）
+
+### 7.1 T1 / T2 确定性复算 100% 闭合契约
+- **`inputs_pdbqt/ligand_<cid>.pdbqt`（或 `delivery-*.zip` 内 `raw/inputs_pdbqt/ligand_<cid>.pdbqt`）**：归档最终候选分子在对接前由库制备生成的**原始输入配体 PDBQT**（保留原始原子序号、Meeko 扭转树 `ROOT`/`BRANCH`、Gasteiger 电荷与大环 `G0/CG0` 伪原子拓扑），消除由交付 SDF 反向重生成 PDBQT 导致的轨迹漂移。
+- **便携式 `Best_Pose_Path`**：`screening_results.csv` 在 `poses/` 与 `inputs_pdbqt/` 落盘后写出，`Best_Pose_Path` 统一记录相对路径 `poses/pose_<cid>.sdf`（保证目录移动、压缩打包与临时目录清理后 `verify` T6 恒可定位）。
+- **全参数透传与模板一致还原**：`conf.txt` 记录实际生效的 `cpu`、`energy_range`、`scoring`、`tier2_seeds`、`max_sigma_dg`、`scratch_policy` 及可选 `flex_pdbqt`；`dockstudio verify --recalculate` 在 T1/T2 复跑时完整透传上述参数，并用与交付层相同的模板拓扑/大环闭环管线还原构象，实测在真实 Vina 1.2.7（MKK4 `8YP5` 与 `1HSG`）上达到 `|ΔAffinity| = 0.00 kcal/mol, RMSD = 0.00 Å`。
+- **小样本 T2 分母与统一包支持**：当候选数 $N < 10$ 时，T2 Top-N 重叠分母按 $\min(10, N)$ 计算（避免候选 $<7$ 时出现假阴性失败）；同时原生支持筛选目录、单任务 `delivery-job-<jid>.zip` 与批量 `delivery-batch-<bid>.zip` 的 T1~T6 全量重算验收。
+
+### 7.2 大吞吐中间层流式压缩与小文件风暴治理（`--scratch-policy`）
+针对万级至十万级配体筛选在 ExFAT / NFS 文件系统上产生数万个 `tier1/dock_<id>/`、`tier2/dock_<id>/seed_<s>/` 微小目录与簇空间膨胀问题，`ScreeningConfig` 与 `dockstudio screen` 提供 `--scratch-policy compact|keep|purge`（默认 `compact`）：
+
+| 策略 | 中间目录 (`tier1/`, `tier2/`, `tier3/`, `docking/`) | `intermediate_poses.jsonl.gz` | 适用场景与断点恢复 (`--resume`) 语义 |
+| :--- | :--- | :--- | :--- |
+| `compact`（默认） | Tier 1 逐分子在飞清理（活跃目录数 $\le$ Worker 数）；Tier 2 淘汰分子即时清理；完结且 `n_aborted == 0` 时全量扫除 | 线程安全追加 RFC 1952 拼接 gzip 流，保存每条中间对接的 `MODEL 1` PDBQT 块（崩溃防截断，运行中可实时流式读取） | Tier 1 checkpoint 记录 `scratch_compacted=true`，Tier 3 候选提前落盘 `poses/pose_<id>.pdbqt`；中途或完结后 `--resume` 零重跑、零假失败，且 `dockstudio inspect --ligand-id <ID>` 可随时追溯被淘汰分子的归档中间构象 |
+| `keep` | 全量保留原始中间子目录 | 不生成 | 需逐个调试引擎原始多构象 `out.pdbqt`（全部 9 个 mode）的专项排障 |
+| `purge` | 与 `compact` 相同节奏即时清理 | 不生成 | 极致磁盘配额受限场景，仅保留最终交付 `poses/`、`inputs_pdbqt/` 与全库打分 CSV/JSONL 账本 |
+
+---
+
+## 八、物理-AI 三维正交精修与主动学习审计表契约（Direction 4 & Direction 3）
+
+所有新增 CSV 均严格遵循 **UTF-8 with BOM (`utf-8-sig`) + `csv.QUOTE_ALL` + 字符串 `Ligand_ID` + 空单元格代表未测量 `null`** 铁律：
+
+1. **`orthogonal_consensus_3d.csv`（`dockstudio refine --boltz-dir`）**：
+   - 固定 18 列：`Ligand_ID, Ligand_Name, Vina_Affinity_kcal_mol, AI_Source_File, Alignment_Mode, Matched_CA_Count, Pocket_CA_RMSD_A, Global_CA_RMSD_A, Atom_Mapping_Mode, Consensus_Inplace_RMSD_A, Consensus_Superposed_RMSD_A, Centroid_Shift_A, Consensus_Status, Boltz_Log_IC50, Boltz_Binder_Prob, Boltz_Ligand_ipTM, Boltz_Complex_pLDDT, Aligned_AI_Pose_Path`。
+   - **主判据 discipline**：`Consensus_Inplace_RMSD_A`（口袋局部 $C_\alpha$ 对齐坐标系下的图自同构原位重原子 RMSD）是唯一正交结合模式判据；`Consensus_Superposed_RMSD_A` 仅作分子内构象辅助参考。
+2. **`pocket_relaxation.csv`（`dockstudio refine`）**：
+   - 固定 19 列：`Ligand_ID, Ligand_Name, Backend_Method, Force_Field, Converged, Relax_Heavy_RMSD_A, Clash_Count_Before, Clash_Count_After, Min_Contact_Before_A, Min_Contact_After_A, Strain_Before_kcal_mol, Strain_After_kcal_mol, HBonds_Before, HBonds_After, PoseCheck_OK_Before, PoseCheck_OK_After, Vina_ScoreOnly_Before_kcal_mol, Vina_ScoreOnly_After_kcal_mol, Relaxed_Pose_Path`。
+   - **降级透明性**：`--backend auto` 在无 OpenMM 环境下必须将 `Backend_Method` 记为 `rdkit_mmff94s_pocket` 并向 `LEDGER` 写入 `RELAX_BACKEND_FALLBACK`，严禁冒充 `openmm_obc2`；显式请求 `--backend openmm` 而依赖缺失时必须硬报错退出。
+3. **`al_rounds_metrics.csv`、`al_surrogate_predictions.csv` 与 `al_manifest.json`（`dockstudio al-screen`）**：
+   - `al_surrogate_predictions.csv` 覆盖入池全量配体，`Was_Docked`（`1`/`0`）与 `Docked_Round` 明确区分真实物理对接实测值（`Observed_Affinity_kcal_mol`）与代理模型预测值（`Predicted_Affinity_Mean_kcal_mol ± Predicted_Affinity_Std_kcal_mol`），未实际对接分子的 `Observed_Affinity_kcal_mol` 严格留空。
+   - 主动学习合并产出的 `funnel.csv`、`screening_results.csv`、`poses/` 与 `inputs_pdbqt/` 完全满足 `dockstudio verify --recalculate` T1~T6 质量守恒与零残差重算契约。

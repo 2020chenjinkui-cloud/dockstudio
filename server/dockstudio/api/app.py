@@ -843,6 +843,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="audit-{jid}.zip"'},
         )
 
+    @app.get("/api/jobs/{jid}/delivery.zip")
+    def job_delivery_zip(jid: str):
+        from ..analysis.delivery import build_job_delivery_zip
+
+        job = runner.get_job(jid)
+        if job is None:
+            return _not_found("job")
+        if job.status != JobStatus.completed or job.result is None:
+            return _error(400, f"job is not completed (status={job.status.value})")
+        project = store.get(job.project_id)
+        related_ids = {
+            job.id,
+            job.project_id,
+            job.request.receptor_id,
+            job.request.ligand_id,
+        }
+        if job.batch_id:
+            related_ids.add(job.batch_id)
+
+        def relevant(event: dict) -> bool:
+            subject = event.get("subject") or {}
+            return subject.get("id") in related_ids or jid in json.dumps(event.get("payload", {}))
+
+        collected = [e for e in events_for(job.project_id).read() if relevant(e)] + [
+            e for e in events_for("_prepared").read() if relevant(e)
+        ]
+        unique: dict[tuple, dict] = {}
+        for event in collected:
+            key = (
+                event.get("ts"),
+                event.get("action"),
+                (event.get("subject") or {}).get("kind"),
+                (event.get("subject") or {}).get("id"),
+            )
+            unique[key] = event
+        events = sorted(unique.values(), key=lambda e: str(e.get("ts", "")))
+        input_hashes = _load_input_hashes(job) or _input_hashes(job)
+        receptor = registry.receptors.get(job.request.receptor_id)
+        ligand = registry.ligands.get(job.request.ligand_id)
+        j_dir = store.job_dir(job.project_id, job.id)
+        j_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = j_dir / "delivery.zip"
+        build_job_delivery_zip(
+            job,
+            zip_path,
+            project=project,
+            receptor=receptor,
+            ligand=ligand,
+            events=events,
+            input_hashes=input_hashes,
+            rescore_tasks=rescore.tasks_of_job(job),
+            job_dir=j_dir,
+        )
+        return Response(
+            zip_path.read_bytes(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="delivery-job-{jid}.zip"'},
+        )
+
     # ------------------------------------------------------------- M4: demo + co-crystal (2.0)
 
     _DEMO_FLAG = "_demo_loaded.json"
@@ -1207,6 +1266,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             csv_text,
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="batch-{bid}-results.csv"'},
+        )
+
+    @app.get("/api/batches/{bid}/delivery.zip")
+    def batch_delivery_zip(bid: str, top_n: int = Query(default=20, ge=1, le=200)) -> Response:
+        import tempfile
+
+        from ..analysis.delivery import build_batch_delivery_zip
+
+        summary = _batch_summary_or_404(bid)
+        if summary is None:
+            return _not_found("batch")
+        res_data = batches.results(bid, registry, sort="affinity", order="asc", limit=10**9)
+        rows = res_data["rows"] if res_data else []
+        jobs_mem = {jid: runner._jobs[jid] for jid in runner._jobs}
+        jobs_list = [jobs_mem.get(j.id, j) for j in batches.jobs_of(bid)]
+        jobs_by_id = {j.id: j for j in jobs_list}
+        project = store.get(summary.project_id)
+        receptor = registry.receptors.get(summary.receptor_id)
+        related_ids = {bid, summary.project_id, summary.receptor_id, *jobs_by_id.keys()}
+        for j in jobs_list:
+            related_ids.add(j.request.ligand_id)
+
+        def relevant(event: dict) -> bool:
+            subject = event.get("subject") or {}
+            return subject.get("id") in related_ids
+
+        collected = [e for e in events_for(summary.project_id).read() if relevant(e)] + [
+            e for e in events_for("_prepared").read() if relevant(e)
+        ]
+        unique: dict[tuple, dict] = {}
+        for event in collected:
+            key = (
+                event.get("ts"),
+                event.get("action"),
+                (event.get("subject") or {}).get("kind"),
+                (event.get("subject") or {}).get("id"),
+            )
+            unique[key] = event
+        events = sorted(unique.values(), key=lambda e: str(e.get("ts", "")))
+
+        with tempfile.TemporaryDirectory(prefix=f"dockstudio_batch_{bid}_") as tmp:
+            zip_path = Path(tmp) / f"delivery-batch-{bid}.zip"
+            build_batch_delivery_zip(
+                summary,
+                rows,
+                jobs_by_id,
+                zip_path,
+                project=project,
+                receptor=receptor,
+                ligands_by_id=dict(registry.ligands),
+                events=events,
+                store_job_dir_fn=store.job_dir,
+                top_n=top_n,
+            )
+            payload = zip_path.read_bytes()
+        return Response(
+            payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="delivery-batch-{bid}.zip"'},
         )
 
     @app.websocket("/ws/batches/{bid}")

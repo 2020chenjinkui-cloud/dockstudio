@@ -123,7 +123,7 @@ def _make_boltz_shim(tmp_path: Path, affinity: float = -6.1, prob: float = 0.91)
     """Python shim that emulates `python -m boltz predict ...`: parses args,
     writes predictions/boltz_results_x/affinity_x.json."""
     shim = tmp_path / "boltz_shim" / "boltz"
-    shim.mkdir(parents=True)
+    shim.mkdir(parents=True, exist_ok=True)
     (shim / "__init__.py").write_text('__version__ = "9.9.9-fake"\n', encoding="utf-8")
     (shim / "__main__.py").write_text(
         textwrap.dedent(

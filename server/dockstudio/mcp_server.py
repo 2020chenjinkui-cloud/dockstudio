@@ -1,0 +1,1482 @@
+"""Native Model Context Protocol (MCP) JSON-RPC 2.0 Server for DockStudio (`dockstudio mcp`).
+
+Zero third-party MCP SDK dependency: implements standard MCP `2024-11-05` / `2025-03-26`
+JSON-RPC 2.0 over `stdio` (supporting both newline-delimited JSON-RPC messages and
+LSP-style `Content-Length` framed messages automatically) so Claude Code, Cursor,
+Antigravity, and custom scientific AI Agents can orchestrate DockStudio natively without
+fragile shell-string escaping.
+
+Guaranteed `stdio` wire hygiene:
+- The real protocol output stream is captured before serving, and `sys.stdout` is
+  redirected to `sys.stderr` during tool execution so RDKit/Meeko/Rich output can
+  never corrupt JSON-RPC framing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from . import __version__
+from .analysis.delivery import DATA_DICTIONARY
+from .analysis.orthogonal_refine import refine_screening_run
+from .analysis.pockets import detect_pockets
+from .analysis.telemetry import SCREENING_DATA_DICTIONARY
+from .cli.commands.inspect_run import inspect_screening_run
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+MCP_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "dockstudio_engines",
+        "description": "Probe CPU/GPU hardware and molecular docking engine availability (vina, smina, unidock, gnina, boltz).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_detect_pockets",
+        "description": "Run geometric binding-pocket cavity detection on a receptor PDB/PDBQT and return ranked box centers & sizes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {
+                    "type": "string",
+                    "description": "Path to receptor PDB or PDBQT file.",
+                },
+                "top_n": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+            },
+            "required": ["receptor_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_prep_receptor",
+        "description": "Clean, protonate, validate polar hydrogens (HD gate), and extract co-crystal ligands from a receptor PDB/mmCIF.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string", "description": "Receptor PDB or mmCIF file path."},
+                "out_dir": {"type": "string", "description": "Optional output directory."},
+                "chain": {
+                    "type": "string",
+                    "description": "Optional single chain ID to retain (e.g. 'A').",
+                },
+                "his_states": {
+                    "type": "string",
+                    "description": "Optional explicit HIS protonation spec (e.g. 'A:94=HIE').",
+                },
+                "keep_metals": {
+                    "type": "string",
+                    "enum": ["none", "auto", "all"],
+                    "default": "auto",
+                },
+                "keep_waters": {
+                    "type": "string",
+                    "default": "none",
+                    "description": "Conserved water policy: 'none', 'pocket', 'all', or comma-separated 'A:324,A:332'.",
+                },
+                "water_max_bfactor": {"type": "number", "default": 40.0},
+            },
+            "required": ["input_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_prep_ligand",
+        "description": "Prepare a 3D ligand PDBQT from SMILES or SDF/MOL2 with physiological pH protonation and ETKDGv3/MMFF94s conformer search.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "smiles": {
+                    "type": "string",
+                    "description": "Ligand SMILES string (provide smiles or input_path).",
+                },
+                "input_path": {"type": "string", "description": "Ligand SDF/MOL2 file path."},
+                "name": {"type": "string", "description": "Ligand identifier/name."},
+                "out_dir": {"type": "string", "description": "Optional output directory."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_dock",
+        "description": "Execute single-ligand docking or co-crystal D9 self-redocking probe (`autobox_cocrystal=true`), optionally writing a self-contained `delivery.zip`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {
+                    "type": "string",
+                    "description": "Path to receptor PDB or PDBQT.",
+                },
+                "ligand_path": {
+                    "type": "string",
+                    "description": "Optional ligand SDF/MOL2/PDBQT path.",
+                },
+                "smiles": {"type": "string", "description": "Optional ligand SMILES string."},
+                "name": {"type": "string", "description": "Optional ligand display name."},
+                "box_center": {"type": "string", "description": "Search box center 'x,y,z' in Å."},
+                "box_size": {
+                    "type": "string",
+                    "default": "22.5,22.5,22.5",
+                    "description": "Search box size 'sx,sy,sz' in Å.",
+                },
+                "autobox_cocrystal": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Auto-center on co-crystal ligand (and redock co-crystal if no ligand supplied).",
+                },
+                "autobox_pocket": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Auto-center on top geometric cavity.",
+                },
+                "engine": {"type": "string", "default": "vina"},
+                "exhaustiveness": {"type": "integer", "default": 8, "minimum": 1, "maximum": 64},
+                "num_modes": {"type": "integer", "default": 9, "minimum": 1, "maximum": 20},
+                "seed": {
+                    "type": "integer",
+                    "description": "Explicit random seed for deterministic reproduction.",
+                },
+                "cpu": {"type": "integer", "minimum": 1},
+                "out_dir": {"type": "string", "description": "Output directory."},
+                "bundle": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also assemble offline 3D + raw `delivery.zip`.",
+                },
+            },
+            "required": ["receptor_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_screen",
+        "description": "Run 3-tier HTVS virtual screening with TCM dual-track support, streaming gzip scratch compaction, and optional fail-fast anomaly guard.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "library_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "box_center": {"type": "string", "description": "'x,y,z' in Å."},
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "engine": {"type": "string", "default": "auto"},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "tier1_ratio": {"type": "number", "default": 0.15},
+                "tier2_ratio": {"type": "number", "default": 0.02},
+                "seeds": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Comma-separated Tier-2 seeds, e.g. '42,1024,2026'.",
+                },
+                "strain_solvent": {
+                    "type": "string",
+                    "enum": ["obc2", "soft", "none"],
+                    "default": "obc2",
+                },
+                "macrocycle_mode": {
+                    "type": "string",
+                    "enum": ["auto-split", "rigid", "flexible"],
+                    "default": "auto-split",
+                },
+                "scratch_policy": {
+                    "type": "string",
+                    "enum": ["compact", "keep", "purge"],
+                    "default": "compact",
+                },
+                "fail_fast_on_anomaly": {"type": "boolean", "default": True},
+                "enable_plip_tier3": {"type": "boolean", "default": True},
+                "enable_gnina_rescore": {"type": "boolean", "default": True},
+                "cpu": {"type": "integer", "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "resume": {"type": "boolean"},
+            },
+            "required": ["receptor_path", "library_path", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_al_screen",
+        "description": "Run Surrogate-Guided Active Learning virtual screening (MaxMin Tanimoto diversity seed + 16-member Morgan-Ridge UCB/EI surrogate) to enrich top hits while saving 60-95% docking compute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "library_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "box_center": {"type": "string", "description": "'x,y,z' in Å."},
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "engine": {"type": "string", "default": "vina"},
+                "init_batch_size": {"type": "integer", "default": 20, "minimum": 1},
+                "batch_per_round": {"type": "integer", "default": 20, "minimum": 1},
+                "max_rounds": {"type": "integer", "default": 3, "minimum": 0},
+                "acquisition": {
+                    "type": "string",
+                    "enum": ["ucb", "ei", "greedy"],
+                    "default": "ucb",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["affinity", "sile", "penalized"],
+                    "default": "affinity",
+                },
+                "surrogate_model": {
+                    "type": "string",
+                    "enum": ["auto", "tanimoto_gp", "ridge"],
+                    "default": "auto",
+                },
+                "kappa": {"type": "number", "default": 1.5},
+                "seed": {"type": "integer", "default": 42},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "cpu": {"type": "integer", "default": 4, "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "error"},
+                "plateau_patience": {"type": "integer", "default": 2, "minimum": 0},
+                "resume": {"type": "boolean", "default": False},
+            },
+            "required": ["receptor_path", "library_path", "out_dir", "box_center"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_screen_start",
+        "description": "Launch a long-running 3-tier HTVS screening job asynchronously in its own process group and return a task handle immediately (avoids MCP client timeouts).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "library_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "box_center": {"type": "string", "description": "'x,y,z' in Å."},
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "engine": {"type": "string", "default": "auto"},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "tier1_ratio": {"type": "number", "default": 0.15},
+                "tier2_ratio": {"type": "number", "default": 0.02},
+                "seeds": {"type": "string", "default": ""},
+                "strain_solvent": {
+                    "type": "string",
+                    "enum": ["obc2", "soft", "none"],
+                    "default": "obc2",
+                },
+                "macrocycle_mode": {
+                    "type": "string",
+                    "enum": ["auto-split", "rigid", "flexible"],
+                    "default": "auto-split",
+                },
+                "scratch_policy": {
+                    "type": "string",
+                    "enum": ["compact", "keep", "purge"],
+                    "default": "compact",
+                },
+                "fail_fast_on_anomaly": {"type": "boolean", "default": True},
+                "enable_plip_tier3": {"type": "boolean", "default": True},
+                "enable_gnina_rescore": {"type": "boolean", "default": True},
+                "cpu": {"type": "integer", "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "resume": {"type": "boolean"},
+            },
+            "required": ["receptor_path", "library_path", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_al_screen_start",
+        "description": "Launch a long-running Active Learning HTVS job asynchronously in its own process group and return a task handle immediately (poll via dockstudio_task_status).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "library_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "box_center": {"type": "string", "description": "'x,y,z' in Å."},
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "engine": {"type": "string", "default": "vina"},
+                "init_batch_size": {"type": "integer", "default": 20, "minimum": 1},
+                "batch_per_round": {"type": "integer", "default": 20, "minimum": 1},
+                "max_rounds": {"type": "integer", "default": 3, "minimum": 0},
+                "acquisition": {
+                    "type": "string",
+                    "enum": ["ucb", "ei", "greedy"],
+                    "default": "ucb",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["affinity", "sile", "penalized"],
+                    "default": "affinity",
+                },
+                "surrogate_model": {
+                    "type": "string",
+                    "enum": ["auto", "tanimoto_gp", "ridge"],
+                    "default": "auto",
+                },
+                "kappa": {"type": "number", "default": 1.5},
+                "seed": {"type": "integer", "default": 42},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "cpu": {"type": "integer", "default": 4, "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "error"},
+                "plateau_patience": {"type": "integer", "default": 2, "minimum": 0},
+                "resume": {"type": "boolean", "default": False},
+            },
+            "required": ["receptor_path", "library_path", "out_dir", "box_center"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_task_status",
+        "description": "Poll the status, live telemetry, AL checkpoint progress, manifest summary, and recent log tail of an async task launched by dockstudio_screen_start or dockstudio_al_screen_start.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Task handle returned by *_start (optional if run_dir is provided).",
+                },
+                "run_dir": {
+                    "type": "string",
+                    "description": "Output run directory containing mcp_task.json (optional if task_id is provided).",
+                },
+                "tail_lines": {"type": "integer", "default": 20, "minimum": 0, "maximum": 200},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_task_cancel",
+        "description": "Gracefully terminate a running async task and its entire child process group (SIGTERM -> 3s wait -> SIGKILL).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Task handle returned by *_start (optional if run_dir is provided).",
+                },
+                "run_dir": {
+                    "type": "string",
+                    "description": "Output run directory containing mcp_task.json (optional if task_id is provided).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_inspect",
+        "description": "Query a live or completed screening directory in milliseconds: slice top/eliminated/chemotypes/clusters, trace a single ligand (including archived intermediate poses), and get deterministic root-cause diagnostics & `cli_overrides`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_dir": {"type": "string"},
+                "view": {
+                    "type": "string",
+                    "enum": [
+                        "overview",
+                        "diagnostics",
+                        "top",
+                        "eliminated",
+                        "chemotypes",
+                        "clusters",
+                        "ligand",
+                    ],
+                    "default": "overview",
+                },
+                "ligand_id": {"type": "string"},
+                "chemotype": {
+                    "type": "string",
+                    "enum": ["plain", "glycoside", "aglycone", "macrocycle"],
+                },
+                "track": {"type": "string", "enum": ["parent", "aglycone"]},
+                "eliminated_by": {"type": "string"},
+                "only_clean": {"type": "boolean", "default": False},
+                "cluster_reps_only": {"type": "boolean", "default": False},
+                "from_full_library": {"type": "boolean", "default": False},
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["ecr", "affinity", "sile", "strain"],
+                    "default": "ecr",
+                },
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
+                "pocket_probe": {"type": "boolean", "default": True},
+            },
+            "required": ["run_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_verify",
+        "description": "Run T1-T6 scientific delivery verification (with optional `recalculate=true` deterministic Vina re-docking) on a screening directory or `delivery-*.zip` bundle.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Screening output directory or `delivery-*.zip` path.",
+                },
+                "recalculate": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Execute real T1/T2 Vina re-docking verification.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_refine",
+        "description": "Run Direction-4 Physics-AI 3D orthogonal conformer consensus (Boltz-2/AF3 mmCIF/PDB vs Vina in-place & superposed RMSD) and/or pocket-restrained force-field short relaxation on Top-N candidates.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_path": {
+                    "type": "string",
+                    "description": "Screening run directory or single pose SDF path.",
+                },
+                "out_dir": {"type": "string", "description": "Optional output directory."},
+                "receptor_path": {
+                    "type": "string",
+                    "description": "Optional explicit receptor PDB/PDBQT path.",
+                },
+                "boltz_dir": {
+                    "type": "string",
+                    "description": "Optional Boltz-2 / AI complex predictions directory for 3D consensus RMSD.",
+                },
+                "top_n": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100},
+                "enable_relax": {"type": "boolean", "default": True},
+                "backend": {
+                    "type": "string",
+                    "enum": ["auto", "openmm", "rdkit"],
+                    "default": "auto",
+                },
+                "max_steps": {"type": "integer", "default": 150, "minimum": 1, "maximum": 2000},
+                "restraint_k": {"type": "number", "default": 2.0, "minimum": 0.0},
+                "rescore_vina": {"type": "boolean", "default": False},
+            },
+            "required": ["target_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_ensemble_screen",
+        "description": "Run multi-conformation ensemble virtual screening across >=2 receptor states with pocket C-alpha Kabsch box mapping, optional conserved waters, and Boltzmann free-energy fusion.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptors": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "description": "List of 'LABEL=PATH' receptor conformations (first is reference frame).",
+                },
+                "library_path": {"type": "string"},
+                "box_center": {
+                    "type": "string",
+                    "description": "Reference box center 'x,y,z' in Å.",
+                },
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "out_dir": {"type": "string"},
+                "mode": {"type": "string", "enum": ["screen", "al-screen"], "default": "screen"},
+                "weights": {
+                    "type": "string",
+                    "description": "Optional comma-separated prior weights, e.g. '0.7,0.3'.",
+                },
+                "temperature_k": {"type": "number", "default": 298.15},
+                "align_receptors": {"type": "boolean", "default": True},
+                "keep_waters": {"type": "string", "default": "none"},
+                "water_max_bfactor": {"type": "number", "default": 40.0},
+                "water_min_hbonds": {"type": "integer", "default": 2, "minimum": 0},
+                "keep_metals": {
+                    "type": "string",
+                    "enum": ["none", "auto", "all"],
+                    "default": "none",
+                },
+                "engine": {"type": "string", "default": "vina"},
+                "seed": {"type": "integer", "default": 42},
+                "cpu": {"type": "integer", "default": 4, "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "tiered": {"type": "boolean", "default": False},
+                "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "warn"},
+                "resume": {"type": "boolean", "default": False},
+                "init_batch_size": {"type": "integer", "default": 20, "minimum": 1},
+                "batch_per_round": {"type": "integer", "default": 20, "minimum": 1},
+                "max_rounds": {"type": "integer", "default": 3, "minimum": 0},
+                "acquisition": {
+                    "type": "string",
+                    "enum": ["ucb", "ei", "greedy"],
+                    "default": "ucb",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["affinity", "sile", "penalized"],
+                    "default": "affinity",
+                },
+                "surrogate_model": {
+                    "type": "string",
+                    "enum": ["auto", "tanimoto_gp", "ridge"],
+                    "default": "auto",
+                },
+            },
+            "required": ["receptors", "library_path", "box_center", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_ensemble_screen_start",
+        "description": "Launch a multi-conformation ensemble screening job asynchronously in its own process group and return a task handle immediately.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptors": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "description": "List of 'LABEL=PATH' receptor conformations (first is reference frame).",
+                },
+                "library_path": {"type": "string"},
+                "box_center": {
+                    "type": "string",
+                    "description": "Reference box center 'x,y,z' in Å.",
+                },
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "out_dir": {"type": "string"},
+                "mode": {"type": "string", "enum": ["screen", "al-screen"], "default": "screen"},
+                "weights": {"type": "string"},
+                "temperature_k": {"type": "number", "default": 298.15},
+                "align_receptors": {"type": "boolean", "default": True},
+                "keep_waters": {"type": "string", "default": "none"},
+                "water_max_bfactor": {"type": "number", "default": 40.0},
+                "water_min_hbonds": {"type": "integer", "default": 2, "minimum": 0},
+                "keep_metals": {
+                    "type": "string",
+                    "enum": ["none", "auto", "all"],
+                    "default": "none",
+                },
+                "engine": {"type": "string", "default": "vina"},
+                "seed": {"type": "integer", "default": 42},
+                "cpu": {"type": "integer", "default": 4, "minimum": 1},
+                "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
+                "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "tiered": {"type": "boolean", "default": False},
+                "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "warn"},
+                "resume": {"type": "boolean", "default": False},
+                "init_batch_size": {"type": "integer", "default": 20, "minimum": 1},
+                "batch_per_round": {"type": "integer", "default": 20, "minimum": 1},
+                "max_rounds": {"type": "integer", "default": 3, "minimum": 0},
+                "acquisition": {
+                    "type": "string",
+                    "enum": ["ucb", "ei", "greedy"],
+                    "default": "ucb",
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["affinity", "sile", "penalized"],
+                    "default": "affinity",
+                },
+                "surrogate_model": {
+                    "type": "string",
+                    "enum": ["auto", "tanimoto_gp", "ridge"],
+                    "default": "auto",
+                },
+            },
+            "required": ["receptors", "library_path", "box_center", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+)
+
+MCP_RESOURCES: tuple[dict[str, Any], ...] = (
+    {
+        "uri": "dockstudio://schema/data-dictionary",
+        "name": "DockStudio Scientific Data Dictionary",
+        "description": "Authoritative column contracts, null-vs-zero rules, and D9 in-place vs superposed RMSD definitions.",
+        "mimeType": "application/json",
+    },
+)
+
+
+def _build_screen_argv(args: dict[str, Any]) -> list[str]:
+    cmd = [
+        "screen",
+        "--non-interactive",
+        "--receptor",
+        str(args["receptor_path"]),
+        "--library",
+        str(args["library_path"]),
+        "--out",
+        str(args["out_dir"]),
+        "--json",
+    ]
+    if args.get("box_center"):
+        cmd.append(f"--box-center={args['box_center']}")
+    if args.get("box_size"):
+        cmd.extend(["--box-size", str(args["box_size"])])
+    if args.get("engine"):
+        cmd.extend(["--engine", str(args["engine"])])
+    cmd.append("--tcm-mode" if args.get("tcm_mode", True) else "--no-tcm-mode")
+    if args.get("tier1_ratio") is not None:
+        cmd.extend(["--tier1-ratio", str(float(args["tier1_ratio"]))])
+    if args.get("tier2_ratio") is not None:
+        cmd.extend(["--tier2-ratio", str(float(args["tier2_ratio"]))])
+    if args.get("seeds"):
+        cmd.extend(["--seeds", str(args["seeds"])])
+    if args.get("strain_solvent"):
+        cmd.extend(["--strain-solvent", str(args["strain_solvent"])])
+    if args.get("macrocycle_mode"):
+        cmd.extend(["--macrocycle-mode", str(args["macrocycle_mode"])])
+    if args.get("scratch_policy"):
+        cmd.extend(["--scratch-policy", str(args["scratch_policy"])])
+    if args.get("fail_fast_on_anomaly", True):
+        cmd.append("--fail-fast-on-anomaly")
+    cmd.append("--enable-plip-tier3" if args.get("enable_plip_tier3", True) else "--no-plip-tier3")
+    cmd.append(
+        "--enable-gnina-rescore" if args.get("enable_gnina_rescore", True) else "--no-gnina-rescore"
+    )
+    if args.get("cpu") is not None:
+        cmd.extend(["--cpu", str(int(args["cpu"]))])
+    if args.get("cpu_per_job") is not None:
+        cmd.extend(["--cpu-per-job", str(int(args["cpu_per_job"]))])
+    if args.get("prep_workers") is not None:
+        cmd.extend(["--prep-workers", str(int(args["prep_workers"]))])
+    if args.get("resume") is True:
+        cmd.append("--resume")
+    elif args.get("resume") is False:
+        cmd.append("--no-resume")
+    return cmd
+
+
+def _build_al_screen_argv(args: dict[str, Any]) -> list[str]:
+    cmd = [
+        "al-screen",
+        "--receptor",
+        str(args["receptor_path"]),
+        "--library",
+        str(args["library_path"]),
+        f"--box-center={args['box_center']}",
+        "--out",
+        str(args["out_dir"]),
+        "--json",
+    ]
+    if args.get("box_size"):
+        cmd.extend(["--box-size", str(args["box_size"])])
+    if args.get("engine"):
+        cmd.extend(["--engine", str(args["engine"])])
+    if args.get("init_batch_size") is not None:
+        cmd.extend(["--init-batch", str(int(args["init_batch_size"]))])
+    if args.get("batch_per_round") is not None:
+        cmd.extend(["--batch-size", str(int(args["batch_per_round"]))])
+    if args.get("max_rounds") is not None:
+        cmd.extend(["--rounds", str(int(args["max_rounds"]))])
+    if args.get("acquisition"):
+        cmd.extend(["--acquisition", str(args["acquisition"])])
+    if args.get("target"):
+        cmd.extend(["--target", str(args["target"])])
+    if args.get("surrogate_model"):
+        cmd.extend(["--surrogate", str(args["surrogate_model"])])
+    if args.get("kappa") is not None:
+        cmd.extend(["--kappa", str(float(args["kappa"]))])
+    if args.get("seed") is not None:
+        cmd.extend(["--seed", str(int(args["seed"]))])
+    if not args.get("tcm_mode", True):
+        cmd.append("--no-tcm-mode")
+    if args.get("cpu") is not None:
+        cmd.extend(["--cpu", str(int(args["cpu"]))])
+    if args.get("cpu_per_job") is not None:
+        cmd.extend(["--cpu-per-job", str(int(args["cpu_per_job"]))])
+    if args.get("prep_workers") is not None:
+        cmd.extend(["--prep-workers", str(int(args["prep_workers"]))])
+    if args.get("posecheck_gate"):
+        cmd.extend(["--posecheck-gate", str(args["posecheck_gate"])])
+    if args.get("plateau_patience") is not None:
+        cmd.extend(["--plateau-patience", str(int(args["plateau_patience"]))])
+    if args.get("resume"):
+        cmd.append("--resume")
+    return cmd
+
+
+def _build_ensemble_screen_argv(args: dict[str, Any]) -> list[str]:
+    cmd = ["ensemble-screen"]
+    for spec in args.get("receptors") or []:
+        cmd.extend(["--receptor", str(spec)])
+    cmd.extend(
+        [
+            "--library",
+            str(args["library_path"]),
+            f"--box-center={args['box_center']}",
+            "--out",
+            str(args["out_dir"]),
+            "--json",
+        ]
+    )
+    if args.get("box_size"):
+        cmd.extend(["--box-size", str(args["box_size"])])
+    if args.get("mode"):
+        cmd.extend(["--mode", str(args["mode"])])
+    if args.get("weights"):
+        cmd.extend(["--weights", str(args["weights"])])
+    if args.get("temperature_k") is not None:
+        cmd.extend(["--temperature", str(float(args["temperature_k"]))])
+    if args.get("align_receptors") is False:
+        cmd.append("--no-align")
+    if args.get("keep_waters"):
+        cmd.extend(["--keep-waters", str(args["keep_waters"])])
+    if args.get("water_max_bfactor") is not None:
+        cmd.extend(["--water-max-bfactor", str(float(args["water_max_bfactor"]))])
+    if args.get("water_min_hbonds") is not None:
+        cmd.extend(["--water-min-hbonds", str(int(args["water_min_hbonds"]))])
+    if args.get("keep_metals"):
+        cmd.extend(["--keep-metals", str(args["keep_metals"])])
+    if args.get("engine"):
+        cmd.extend(["--engine", str(args["engine"])])
+    if args.get("seed") is not None:
+        cmd.extend(["--seed", str(int(args["seed"]))])
+    if args.get("cpu") is not None:
+        cmd.extend(["--cpu", str(int(args["cpu"]))])
+    if args.get("cpu_per_job") is not None:
+        cmd.extend(["--cpu-per-job", str(int(args["cpu_per_job"]))])
+    if args.get("prep_workers") is not None:
+        cmd.extend(["--prep-workers", str(int(args["prep_workers"]))])
+    if not args.get("tcm_mode", True):
+        cmd.append("--no-tcm-mode")
+    if args.get("tiered"):
+        cmd.append("--tiered")
+    if args.get("posecheck_gate"):
+        cmd.extend(["--posecheck-gate", str(args["posecheck_gate"])])
+    if args.get("resume"):
+        cmd.append("--resume")
+    if args.get("init_batch_size") is not None:
+        cmd.extend(["--init-batch", str(int(args["init_batch_size"]))])
+    if args.get("batch_per_round") is not None:
+        cmd.extend(["--batch-size", str(int(args["batch_per_round"]))])
+    if args.get("max_rounds") is not None:
+        cmd.extend(["--rounds", str(int(args["max_rounds"]))])
+    if args.get("acquisition"):
+        cmd.extend(["--acquisition", str(args["acquisition"])])
+    if args.get("target"):
+        cmd.extend(["--target", str(args["target"])])
+    if args.get("surrogate_model"):
+        cmd.extend(["--surrogate", str(args["surrogate_model"])])
+    return cmd
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_root not in parts:
+        parts.insert(0, pkg_root)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _pid_is_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _tail_lines(path: Path, n_lines: int) -> list[str]:
+    if n_lines <= 0 or not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-n_lines:]
+    except OSError:
+        return []
+
+
+class McpTaskManager:
+    """Thread-safe async CLI task handle manager backed by ``mcp_task.json`` + ``mcp_task.log``."""
+
+    META_FILENAME = "mcp_task.json"
+    LOG_FILENAME = "mcp_task.log"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tasks: dict[str, dict[str, Any]] = {}
+
+    def _write_meta(self, meta_path: Path, meta: dict[str, Any]) -> None:
+        tmp = meta_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(meta_path)
+
+    def start_cli_task(self, command: str, cli_argv: list[str], run_dir: Path) -> dict[str, Any]:
+        run_dir = Path(run_dir).expanduser().resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        task_id = uuid.uuid4().hex[:12]
+        meta_path = run_dir / self.META_FILENAME
+        log_path = run_dir / self.LOG_FILENAME
+        log_fh = log_path.open("wb")
+        full_cmd = [
+            sys.executable,
+            "-c",
+            "import sys; from dockstudio.cli import main; raise SystemExit(main(sys.argv[1:]))",
+            *cli_argv,
+        ]
+        try:
+            proc = subprocess.Popen(
+                full_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=_subprocess_env(),
+                start_new_session=(os.name == "posix"),
+            )
+        except Exception:
+            log_fh.close()
+            raise
+
+        meta = {
+            "task_id": task_id,
+            "command": command,
+            "argv": cli_argv,
+            "pid": proc.pid,
+            "status": "running",
+            "run_dir": str(run_dir),
+            "meta_path": str(meta_path),
+            "log_path": str(log_path),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ended_at": None,
+            "exit_code": None,
+        }
+        self._write_meta(meta_path, meta)
+        with self._lock:
+            self._tasks[task_id] = {
+                "proc": proc,
+                "log_fh": log_fh,
+                "run_dir": run_dir,
+                "meta_path": meta_path,
+                "log_path": log_path,
+                "meta": meta,
+            }
+        return {"ok": True, **meta}
+
+    def _resolve_entry(
+        self, task_id: str | None = None, run_dir: str | None = None
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, Path | None]:
+        with self._lock:
+            if task_id and task_id in self._tasks:
+                entry = self._tasks[task_id]
+                return entry, dict(entry["meta"]), entry["run_dir"]
+            if run_dir:
+                resolved = Path(run_dir).expanduser().resolve()
+                for entry in self._tasks.values():
+                    if entry["run_dir"] == resolved:
+                        return entry, dict(entry["meta"]), resolved
+        if run_dir:
+            resolved = Path(run_dir).expanduser().resolve()
+            meta = _read_json_if_exists(resolved / self.META_FILENAME)
+            if meta is not None:
+                return None, meta, resolved
+        return None, None, None
+
+    def get_status(
+        self,
+        *,
+        task_id: str | None = None,
+        run_dir: str | None = None,
+        tail_lines: int = 20,
+    ) -> tuple[bool, dict[str, Any]]:
+        if not task_id and not run_dir:
+            return False, {"ok": False, "error": "必须提供 task_id 或 run_dir 参数"}
+        entry, meta, resolved_dir = self._resolve_entry(task_id=task_id, run_dir=run_dir)
+        if meta is None or resolved_dir is None:
+            return False, {
+                "ok": False,
+                "error": f"未找到任务 (task_id={task_id!r}, run_dir={run_dir!r})",
+            }
+
+        meta_path = resolved_dir / self.META_FILENAME
+        log_path = resolved_dir / self.LOG_FILENAME
+        changed = False
+        if entry is not None:
+            proc: subprocess.Popen[bytes] = entry["proc"]
+            rc = proc.poll()
+            if rc is not None and entry["meta"]["status"] == "running":
+                entry["meta"]["exit_code"] = rc
+                entry["meta"]["status"] = "completed" if rc == 0 else "failed"
+                entry["meta"]["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                try:
+                    entry["log_fh"].close()
+                except OSError:
+                    pass
+                self._write_meta(meta_path, entry["meta"])
+                changed = True
+            meta = dict(entry["meta"])
+        elif meta.get("status") == "running" and not _pid_is_alive(meta.get("pid")):
+            # External/post-restart reconciliation
+            has_done = (
+                (resolved_dir / "al_manifest.json").is_file()
+                or (resolved_dir / "agent_manifest.json").is_file()
+                or (resolved_dir / "ensemble_manifest.json").is_file()
+            )
+            meta["status"] = "completed" if has_done else "exited"
+            meta["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._write_meta(meta_path, meta)
+            changed = True
+
+        _ = changed
+        al_ckpt_path = resolved_dir / "al_checkpoint.jsonl"
+        al_progress: dict[str, Any] | None = None
+        if al_ckpt_path.is_file():
+            ckpt_lines = [
+                ln
+                for ln in al_ckpt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+            if ckpt_lines:
+                try:
+                    last = json.loads(ckpt_lines[-1])
+                    al_progress = {
+                        "completed_rounds": len(ckpt_lines),
+                        "last_round": last.get("round"),
+                        "last_summary": last.get("r_summary"),
+                    }
+                except json.JSONDecodeError:
+                    al_progress = {"completed_rounds": len(ckpt_lines)}
+
+        telemetry = _read_json_if_exists(resolved_dir / "live_telemetry.json")
+        manifest = (
+            _read_json_if_exists(resolved_dir / "al_manifest.json")
+            or _read_json_if_exists(resolved_dir / "agent_manifest.json")
+            or _read_json_if_exists(resolved_dir / "ensemble_manifest.json")
+        )
+        return True, {
+            "ok": True,
+            **meta,
+            "live_telemetry": telemetry,
+            "al_progress": al_progress,
+            "manifest_summary": manifest,
+            "log_tail": _tail_lines(log_path, int(tail_lines)),
+        }
+
+    def cancel(
+        self,
+        *,
+        task_id: str | None = None,
+        run_dir: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        if not task_id and not run_dir:
+            return False, {"ok": False, "error": "必须提供 task_id 或 run_dir 参数"}
+        entry, meta, resolved_dir = self._resolve_entry(task_id=task_id, run_dir=run_dir)
+        if meta is None or resolved_dir is None:
+            return False, {
+                "ok": False,
+                "error": f"未找到任务 (task_id={task_id!r}, run_dir={run_dir!r})",
+            }
+
+        pid = int(meta.get("pid") or 0)
+        already_done = meta.get("status") in ("completed", "failed", "cancelled", "exited")
+        if entry is not None:
+            proc: subprocess.Popen[bytes] = entry["proc"]
+            if proc.poll() is None:
+                self._terminate_group(proc, pid)
+                already_done = False
+            exit_code = proc.poll()
+            try:
+                entry["log_fh"].close()
+            except OSError:
+                pass
+            if not already_done:
+                entry["meta"]["status"] = "cancelled"
+                entry["meta"]["exit_code"] = exit_code
+                entry["meta"]["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self._write_meta(resolved_dir / self.META_FILENAME, entry["meta"])
+            meta = dict(entry["meta"])
+        elif not already_done and pid > 0 and _pid_is_alive(pid):
+            self._terminate_pid_group(pid)
+            meta["status"] = "cancelled"
+            meta["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._write_meta(resolved_dir / self.META_FILENAME, meta)
+
+        return True, {"ok": True, "already_finished": already_done, **meta}
+
+    @staticmethod
+    def _terminate_group(proc: subprocess.Popen[bytes], pid: int) -> None:
+        if os.name == "posix" and pid > 0:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGTERM)
+        else:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if os.name == "posix" and pid > 0:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+
+    @staticmethod
+    def _terminate_pid_group(pid: int) -> None:
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGTERM)
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not _pid_is_alive(pid):
+                return
+            time.sleep(0.05)
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
+TASK_MANAGER = McpTaskManager()
+
+
+def _run_cli_json_captured(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    """Invoke ``dockstudio.cli.main(argv)`` capturing stdout/stderr cleanly in-process."""
+    from .cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            rc = cli_main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+    raw_out = out_buf.getvalue().strip()
+    if raw_out:
+        try:
+            return rc, json.loads(raw_out)
+        except json.JSONDecodeError:
+            pass
+    return rc, {
+        "ok": rc == 0,
+        "exit_code": rc,
+        "stdout": raw_out,
+        "stderr": err_buf.getvalue().strip(),
+    }
+
+
+def dispatch_mcp_tool(
+    name: str, arguments: dict[str, Any] | None = None
+) -> tuple[bool, dict[str, Any]]:
+    """Execute one DockStudio MCP tool and return ``(ok, structured_dict)``."""
+    args = dict(arguments or {})
+    err_sink = io.StringIO()
+
+    try:
+        with contextlib.redirect_stdout(err_sink), contextlib.redirect_stderr(err_sink):
+            if name == "dockstudio_detect_pockets":
+                rec_p = Path(str(args["receptor_path"])).expanduser().resolve()
+                if not rec_p.is_file():
+                    return False, {"ok": False, "error": f"受体文件不存在: {rec_p}"}
+                top_n = int(args.get("top_n", 5))
+                pockets = detect_pockets(rec_p, top_n=top_n)
+                return True, {
+                    "ok": True,
+                    "receptor_path": str(rec_p),
+                    "n_pockets": len(pockets),
+                    "pockets": [p.model_dump(mode="json") for p in pockets],
+                }
+
+            if name == "dockstudio_inspect":
+                payload = inspect_screening_run(
+                    Path(str(args["run_dir"])).expanduser().resolve(),
+                    view=str(args.get("view", "overview")),
+                    ligand_id=args.get("ligand_id"),
+                    chemotype=args.get("chemotype"),
+                    track=args.get("track"),
+                    eliminated_by=args.get("eliminated_by"),
+                    only_clean=bool(args.get("only_clean", False)),
+                    cluster_reps_only=bool(args.get("cluster_reps_only", False)),
+                    from_full_library=bool(args.get("from_full_library", False)),
+                    sort_by=str(args.get("sort_by", "ecr")),
+                    limit=int(args.get("limit", 20)),
+                    pocket_probe=bool(args.get("pocket_probe", True)),
+                )
+                return True, {"ok": True, **payload}
+
+            if name == "dockstudio_refine":
+                summary = refine_screening_run(
+                    Path(str(args["target_path"])).expanduser().resolve(),
+                    out_dir=Path(str(args["out_dir"])).expanduser().resolve()
+                    if args.get("out_dir")
+                    else None,
+                    receptor_path=Path(str(args["receptor_path"])).expanduser().resolve()
+                    if args.get("receptor_path")
+                    else None,
+                    boltz_dir=Path(str(args["boltz_dir"])).expanduser().resolve()
+                    if args.get("boltz_dir")
+                    else None,
+                    top_n=int(args.get("top_n", 10)),
+                    enable_relax=bool(args.get("enable_relax", True)),
+                    backend=str(args.get("backend", "auto")),
+                    max_steps=int(args.get("max_steps", 150)),
+                    restraint_k=float(args.get("restraint_k", 2.0)),
+                    rescore_vina=bool(args.get("rescore_vina", False)),
+                )
+                return True, {"ok": True, **summary}
+
+        # Tools backed by `--json` CLI commands
+        if name == "dockstudio_engines":
+            rc, data = _run_cli_json_captured(["engines", "--json"])
+            return rc == 0, data
+
+        if name == "dockstudio_prep_receptor":
+            cmd = ["prep", "receptor", "-i", str(args["input_path"]), "--non-interactive", "--json"]
+            if args.get("out_dir"):
+                cmd.extend(["--out", str(args["out_dir"])])
+            if args.get("chain"):
+                cmd.extend(["--chain", str(args["chain"])])
+            if args.get("his_states"):
+                cmd.extend(["--his-states", str(args["his_states"])])
+            if args.get("keep_metals"):
+                cmd.extend(["--keep-metals", str(args["keep_metals"])])
+            if args.get("keep_waters"):
+                cmd.extend(["--keep-waters", str(args["keep_waters"])])
+            if args.get("water_max_bfactor") is not None:
+                cmd.extend(["--water-max-bfactor", str(float(args["water_max_bfactor"]))])
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_prep_ligand":
+            cmd = ["prep", "ligand", "--non-interactive", "--json"]
+            if args.get("input_path"):
+                cmd.extend(["-i", str(args["input_path"])])
+            if args.get("smiles"):
+                cmd.extend(["--smiles", str(args["smiles"])])
+            if args.get("name"):
+                cmd.extend(["--name", str(args["name"])])
+            if args.get("out_dir"):
+                cmd.extend(["--out", str(args["out_dir"])])
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_dock":
+            cmd = ["dock", "-r", str(args["receptor_path"]), "--non-interactive", "--json"]
+            if args.get("ligand_path"):
+                cmd.extend(["-l", str(args["ligand_path"])])
+            if args.get("smiles"):
+                cmd.extend(["--smiles", str(args["smiles"])])
+            if args.get("name"):
+                cmd.extend(["--name", str(args["name"])])
+            if args.get("box_center"):
+                cmd.extend(["--box-center", str(args["box_center"])])
+            if args.get("box_size"):
+                cmd.extend(["--box-size", str(args["box_size"])])
+            if args.get("autobox_cocrystal"):
+                cmd.append("--autobox-cocrystal")
+            if args.get("autobox_pocket"):
+                cmd.append("--autobox-pocket")
+            if args.get("engine"):
+                cmd.extend(["-e", str(args["engine"])])
+            if args.get("exhaustiveness") is not None:
+                cmd.extend(["--exhaustiveness", str(int(args["exhaustiveness"]))])
+            if args.get("num_modes") is not None:
+                cmd.extend(["--num-modes", str(int(args["num_modes"]))])
+            if args.get("seed") is not None:
+                cmd.extend(["--seed", str(int(args["seed"]))])
+            if args.get("cpu") is not None:
+                cmd.extend(["-c", str(int(args["cpu"]))])
+            if args.get("out_dir"):
+                cmd.extend(["-o", str(args["out_dir"])])
+            if args.get("bundle"):
+                cmd.append("--bundle")
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_screen":
+            cmd = _build_screen_argv(args)
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_al_screen":
+            cmd = _build_al_screen_argv(args)
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_ensemble_screen":
+            cmd = _build_ensemble_screen_argv(args)
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_ensemble_screen_start":
+            cmd = _build_ensemble_screen_argv(args)
+            info = TASK_MANAGER.start_cli_task("ensemble-screen", cmd, Path(str(args["out_dir"])))
+            return True, info
+
+        if name == "dockstudio_screen_start":
+            cmd = _build_screen_argv(args)
+            info = TASK_MANAGER.start_cli_task("screen", cmd, Path(str(args["out_dir"])))
+            return True, info
+
+        if name == "dockstudio_al_screen_start":
+            cmd = _build_al_screen_argv(args)
+            info = TASK_MANAGER.start_cli_task("al-screen", cmd, Path(str(args["out_dir"])))
+            return True, info
+
+        if name == "dockstudio_task_status":
+            return TASK_MANAGER.get_status(
+                task_id=args.get("task_id"),
+                run_dir=args.get("run_dir"),
+                tail_lines=int(args.get("tail_lines", 20)),
+            )
+
+        if name == "dockstudio_task_cancel":
+            return TASK_MANAGER.cancel(
+                task_id=args.get("task_id"),
+                run_dir=args.get("run_dir"),
+            )
+
+        if name == "dockstudio_verify":
+            cmd = ["verify", str(args["path"]), "--json"]
+            if args.get("recalculate"):
+                cmd.append("--recalculate")
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        return False, {"ok": False, "error": f"Unknown MCP tool: {name!r}"}
+    except Exception as exc:
+        return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 request/notification and return response dict (or None for notifications)."""
+    method = str(msg.get("method") or "")
+    msg_id = msg.get("id")
+    is_notification = "id" not in msg
+
+    if is_notification:
+        return None
+
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+        negotiated = (
+            client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "dockstudio-mcp",
+                    "version": __version__,
+                },
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": list(MCP_TOOLS)}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        known_names = {t["name"] for t in MCP_TOOLS}
+        if tool_name not in known_names:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
+            }
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        ok, result_obj = dispatch_mcp_tool(tool_name, tool_args)
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(result_obj, ensure_ascii=False, indent=2),
+                    }
+                ],
+                "structuredContent": result_obj,
+                "isError": not ok,
+            },
+        }
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": list(MCP_RESOURCES)}}
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if uri == "dockstudio://schema/data-dictionary":
+            combined = {
+                "delivery_bundle_dictionary": DATA_DICTIONARY,
+                "screening_funnel_dictionary": SCREENING_DATA_DICTIONARY,
+            }
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": json.dumps(combined, ensure_ascii=False, indent=2),
+                        }
+                    ]
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _read_next_rpc(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
+    """Read one JSON-RPC message supporting both newline-delimited JSON and Content-Length framing."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, "eof"
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            # Consume remaining headers until blank line
+            while True:
+                hline = stream.readline()
+                if not hline or not hline.strip():
+                    break
+            body = stream.read(length)
+            return json.loads(body.decode("utf-8")), "content-length"
+        return json.loads(stripped.decode("utf-8")), "newline"
+
+
+def _write_rpc(stream: BinaryIO, payload: dict[str, Any], framing: str) -> None:
+    if framing == "content-length":
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        stream.write(raw)
+    stream.flush()
+
+
+def serve_mcp_stdio(
+    in_stream: BinaryIO | None = None,
+    out_stream: BinaryIO | None = None,
+) -> int:
+    """Run the MCP JSON-RPC 2.0 server loop over `stdio`."""
+    reader = in_stream if in_stream is not None else sys.stdin.buffer
+    writer = out_stream if out_stream is not None else sys.stdout.buffer
+
+    while True:
+        try:
+            msg, framing = _read_next_rpc(reader)
+        except json.JSONDecodeError as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            _write_rpc(writer, err_resp, "newline")
+            continue
+        if msg is None:
+            break
+        resp = handle_jsonrpc_message(msg)
+        if resp is not None:
+            _write_rpc(writer, resp, framing)
+    return 0
+
+
+def run_mcp_command(
+    *,
+    list_tools: bool = False,
+    call_tool: str | None = None,
+    args_json: str | None = None,
+    json_output: bool = False,
+) -> int:
+    """CLI handler for ``dockstudio mcp``."""
+    if list_tools:
+        payload = {
+            "server": "dockstudio-mcp",
+            "version": __version__,
+            "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            "n_tools": len(MCP_TOOLS),
+            "tools": list(MCP_TOOLS),
+            "resources": list(MCP_RESOURCES),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if call_tool:
+        try:
+            parsed_args = json.loads(args_json) if args_json else {}
+            if not isinstance(parsed_args, dict):
+                raise TypeError("--args JSON 顶层必须为对象 (object)")
+        except (ValueError, TypeError) as exc:
+            err = {"ok": False, "exit_code": 2, "error": f"非法 --args JSON: {exc}"}
+            if json_output:
+                print(json.dumps(err, ensure_ascii=False))
+            else:
+                print(err["error"], file=sys.stderr)
+            return 2
+        ok, res = dispatch_mcp_tool(call_tool, parsed_args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+
+    return serve_mcp_stdio()

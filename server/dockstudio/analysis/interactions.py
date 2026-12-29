@@ -375,7 +375,11 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                             residue=label,
                             distance=round(d, 2),
                             ligand_atom_ids=[idx],
-                            protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                            protein_coords=[
+                                round(pa.pos[0], 3),
+                                round(pa.pos[1], 3),
+                                round(pa.pos[2], 3),
+                            ],
                             ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                         )
                     )
@@ -394,7 +398,11 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                         residue=label,
                         distance=round(d, 2),
                         ligand_atom_ids=[idx],
-                        protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                        protein_coords=[
+                            round(pa.pos[0], 3),
+                            round(pa.pos[1], 3),
+                            round(pa.pos[2], 3),
+                        ],
                         ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                     )
                 )
@@ -418,7 +426,11 @@ def _run_builtin(protein_pdb: Path, pose_sdf: Path) -> list[Interaction]:
                             residue=label,
                             distance=round(d, 2),
                             ligand_atom_ids=[idx],
-                            protein_coords=[round(pa.pos[0], 3), round(pa.pos[1], 3), round(pa.pos[2], 3)],
+                            protein_coords=[
+                                round(pa.pos[0], 3),
+                                round(pa.pos[1], 3),
+                                round(pa.pos[2], 3),
+                            ],
                             ligand_coords=[round(lp.x, 3), round(lp.y, 3), round(lp.z, 3)],
                         )
                     )

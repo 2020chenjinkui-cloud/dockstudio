@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -47,6 +48,11 @@ from ...analysis.pockets import detect_pockets
 from ...analysis.scoring_rigor import STRAIN_MODES, parse_ecr_weights
 from ...config import get_settings
 from ...core.orchestrator import PrepareRegistry
+from ...core.pose_archive import (
+    DEFAULT_SCRATCH_POLICY,
+    SCRATCH_POLICIES,
+    resolve_scratch_policy,
+)
 from ...core.screen_runner import ScreeningProgressEvent, ScreeningRunner
 from ...engines import available_engines, get_engine
 from ...engines.cuda_env import apply_gpu_id, parse_gpu_id
@@ -215,7 +221,11 @@ def _prompt_text(message: str, default: str = "") -> str:
 
 def _select_docking_params(settings: Any) -> tuple[str, str, DockParams]:
     """Select engine and parameters (for backward compatibility and test monkeypatching)."""
-    return "vina", "vina", DockParams(exhaustiveness=8, num_modes=9, cpu=2, seed=generate_seed(), scoring="vina")
+    return (
+        "vina",
+        "vina",
+        DockParams(exhaustiveness=8, num_modes=9, cpu=2, seed=generate_seed(), scoring="vina"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +264,7 @@ def _refresh_screen_step(step: int, total_steps: int, step_title: str) -> None:
     if sys.stdout.isatty():
         sys.stdout.write("\033[2J\033[H")
         sys.stdout.flush()
-        console.print(make_header(version="2.1.0"))
+        console.print(make_header(version="2.2.0"))
         console.print(_render_screen_stepper(step, total_steps, step_title))
         console.print()
 
@@ -891,7 +901,9 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
                 t2_str = _prompt_text("Tier 2 精筛晋级比例 (0.001~0.5)", default="0.02")
                 tier2_ratio = float(t2_str) if t2_str else 0.02
                 default_seeds_str = ",".join(str(s) for s in generate_seeds(3))
-                seeds_str = _prompt_text("Tier 2 随机种子列表 (逗号分隔)", default=default_seeds_str)
+                seeds_str = _prompt_text(
+                    "Tier 2 随机种子列表 (逗号分隔)", default=default_seeds_str
+                )
                 parsed_seeds = parse_seeds_spec(seeds_str, default_count=3)
                 strain_str = _prompt_text("配体张力能上限 (kcal/mol)", default="8.0")
                 strain_threshold = float(strain_str) if strain_str else 8.0
@@ -1088,6 +1100,7 @@ def run_screen_interactive(demo: bool = False, **overrides: Any) -> int:
         # P0a-2: the full-library export is a real switch on the runner (the flag
         # controls whether the file is produced at all, not a post-hoc unlink).
         config.report_all = bool(overrides.get("report_all", True))
+        config.scratch_policy = resolve_scratch_policy(overrides.get("scratch_policy"))
 
         lib_ligands = {
             lid: registry.ligands[lid] for lid in prepared_lib.ligand_ids if lid in registry.ligands
@@ -1598,8 +1611,15 @@ def run_screen_headless(
     # P2-13/14: multi-tenant GPU isolation & flexible pocket side chains.
     gpu_id: str | None = None,
     flex_residues: str | list[str] | None = None,
+    # Agent telemetry & machine-readable streaming options.
+    json_output: bool = False,
+    jsonl_events: bool = False,
+    fail_fast_on_anomaly: bool = False,
+    scratch_policy: str = DEFAULT_SCRATCH_POLICY,
 ) -> int:
     """Executes high-throughput screening in non-interactive headless mode."""
+    machine_stdout = bool(json_output or jsonl_events)
+    ui_out = Console(stderr=True) if machine_stdout else console
     # P0b-6/7: validate before touching the filesystem/engine so a programmatic
     # caller (API, tests, REPL) gets a clear failure instead of a silent fallback.
     macrocycle_mode = resolve_macrocycle_mode(macrocycle_mode)
@@ -1625,6 +1645,7 @@ def run_screen_headless(
     resolved_tcm_quota = resolve_tcm_track_quota(tcm_track_quota, tcm_mode=tcm_mode)
     resolved_gpu_id = apply_gpu_id(gpu_id)
     resolved_flex_residues = parse_flex_residues(flex_residues)
+    resolved_scratch_policy = resolve_scratch_policy(scratch_policy)
     settings = get_settings()
     registry = PrepareRegistry(settings)
     prep_workers = resolve_prep_workers(prep_workers)
@@ -1638,11 +1659,19 @@ def run_screen_headless(
             library_path = demo_lib
 
     if receptor_path is None or not receptor_path.is_file():
-        console.print(f"[bold #FF6B80]错误: 受体文件不存在或未指定: {receptor_path}[/]")
+        msg = f"受体文件不存在或未指定: {receptor_path}"
+        if json_output:
+            print(json.dumps({"ok": False, "exit_code": 2, "error": msg}, ensure_ascii=False))
+        else:
+            ui_out.print(f"[bold #FF6B80]错误: {msg}[/]")
         return 2
 
     if library_path is None or not library_path.is_file():
-        console.print(f"[bold #FF6B80]错误: 化合物库文件不存在或未指定: {library_path}[/]")
+        msg = f"化合物库文件不存在或未指定: {library_path}"
+        if json_output:
+            print(json.dumps({"ok": False, "exit_code": 2, "error": msg}, ensure_ascii=False))
+        else:
+            ui_out.print(f"[bold #FF6B80]错误: {msg}[/]")
         return 2
 
     if out_dir is None:
@@ -1676,13 +1705,27 @@ def run_screen_headless(
 
     n_ready = len(prepared_lib.ligand_ids)
     if n_ready == 0:
-        console.print("[bold #FF6B80]错误: 化合物库中未提取到有效小分子结构[/]")
-        if prepared_lib.n_prep_timeout:
-            console.print(
-                f"[#FFC107]其中 {prepared_lib.n_prep_timeout} 个分子因 3D 构象生成超过 "
-                f"prep_timeout={prep_timeout:.1f}s 被 watchdog 终止 (prep_timeout)；"
-                f"可用 --prep-timeout 放宽。[/]"
+        msg = "化合物库中未提取到有效小分子结构"
+        if json_output:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 1,
+                        "error": msg,
+                        "n_prep_timeout": prepared_lib.n_prep_timeout,
+                    },
+                    ensure_ascii=False,
+                )
             )
+        else:
+            ui_out.print(f"[bold #FF6B80]错误: {msg}[/]")
+            if prepared_lib.n_prep_timeout:
+                ui_out.print(
+                    f"[#FFC107]其中 {prepared_lib.n_prep_timeout} 个分子因 3D 构象生成超过 "
+                    f"prep_timeout={prep_timeout:.1f}s 被 watchdog 终止 (prep_timeout)；"
+                    f"可用 --prep-timeout 放宽。[/]"
+                )
         return 1
 
     parsed_seeds = parse_seeds_spec(seeds_str, default_count=3)
@@ -1751,6 +1794,7 @@ def run_screen_headless(
         macrocycle_mode=macrocycle_mode,
         gpu_id=resolved_gpu_id,
         flex_residues=resolved_flex_residues,
+        scratch_policy=resolved_scratch_policy,
     )
     # P0a-4: set after the constructor block so the option stays an independent
     # hunk (the funnel options above are owned by P0a-2).
@@ -1759,49 +1803,53 @@ def run_screen_headless(
     # table at all when --no-report-all is given (no write-then-delete).
     config.report_all = bool(report_all)
 
-    console.print(
-        f"[bold #D77757]启动 HTVS 三级漏斗筛选:[/] 受体={rec_id}, 库规模={n_ready} (中药双态={tcm_mode}), "
-        f"引擎={resolved_engine.manifest.name}, 锚点={parsed_anchors or '无'}"
-    )
-    console.print(
-        f"[dim]库清洗: heavy {min_heavy}-{max_heavy} · 去重={dedup} · Stage2 workers={prep_workers} "
-        f"timeout={prep_timeout:.1f}s (超时 {prepared_lib.n_prep_timeout}) · "
-        f"键长门禁={posecheck_gate}[/dim]"
-    )
-    _ph_desc = "关闭 (中性标准态)" if physiological_ph is None else f"{physiological_ph:.1f}"
-    console.print(f"[dim]大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}[/dim]")
-    _plip_desc = (
-        f"Top-{plip_top_n} PLIP 相互作用分析"
-        if enable_plip_tier3 and plip_top_n > 0
-        else "关闭 (PLIP_* 列留空)"
-    )
-    _typed_desc = f" · typed 锚点={', '.join(typed_anchors)}" if anchor_mode == "typed" else ""
-    console.print(f"[dim]锚点语义: {anchor_mode}{_typed_desc} · PLIP: {_plip_desc}[/dim]")
-    console.print(
-        f"[dim]P1.5 策略: strain_solvent={resolved_strain_solvent} · "
-        f"ecr_profile={resolved_ecr_profile} · tcm_track={resolved_tcm_track} "
-        f"(quota={resolved_tcm_quota:g})[/dim]"
-    )
-    if not no_tiered_funnel:
+    if not machine_stdout:
         console.print(
-            f"[dim]漏斗上限: Tier1 max={2 if demo else int(tier1_max)} · Tier2 max={2 if demo else int(tier2_max)} · "
-            f"全库打分表={'--report-all' if report_all else '--no-report-all'}[/dim]"
+            f"[bold #D77757]启动 HTVS 三级漏斗筛选:[/] 受体={rec_id}, 库规模={n_ready} (中药双态={tcm_mode}), "
+            f"引擎={resolved_engine.manifest.name}, 锚点={parsed_anchors or '无'}"
         )
-        for tier_name, ratio, max_c in (
-            ("tier1", tier1_ratio, 2 if demo else int(tier1_max)),
-            ("tier2", tier2_ratio, 2 if demo else int(tier2_max)),
-        ):
-            if ratio >= 1.0:
-                console.print(
-                    f"[#FFC107]提示: --{tier_name}-ratio 1.0 仍受 --{tier_name}-max {max_c} 限制；"
-                    f"若候选数超过该上限将被截断（日志会告警），全库打分表请依赖 --report-all[/]"
-                )
+        console.print(
+            f"[dim]库清洗: heavy {min_heavy}-{max_heavy} · 去重={dedup} · Stage2 workers={prep_workers} "
+            f"timeout={prep_timeout:.1f}s (超时 {prepared_lib.n_prep_timeout}) · "
+            f"键长门禁={posecheck_gate}[/dim]"
+        )
+        _ph_desc = "关闭 (中性标准态)" if physiological_ph is None else f"{physiological_ph:.1f}"
+        console.print(f"[dim]大环处理: {macrocycle_mode} · 生理 pH: {_ph_desc}[/dim]")
+        _plip_desc = (
+            f"Top-{plip_top_n} PLIP 相互作用分析"
+            if enable_plip_tier3 and plip_top_n > 0
+            else "关闭 (PLIP_* 列留空)"
+        )
+        _typed_desc = f" · typed 锚点={', '.join(typed_anchors)}" if anchor_mode == "typed" else ""
+        console.print(f"[dim]锚点语义: {anchor_mode}{_typed_desc} · PLIP: {_plip_desc}[/dim]")
+        console.print(
+            f"[dim]P1.5 策略: strain_solvent={resolved_strain_solvent} · "
+            f"ecr_profile={resolved_ecr_profile} · tcm_track={resolved_tcm_track} "
+            f"(quota={resolved_tcm_quota:g})[/dim]"
+        )
+        if not no_tiered_funnel:
+            console.print(
+                f"[dim]漏斗上限: Tier1 max={2 if demo else int(tier1_max)} · Tier2 max={2 if demo else int(tier2_max)} · "
+                f"全库打分表={'--report-all' if report_all else '--no-report-all'}[/dim]"
+            )
+            for tier_name, ratio, max_c in (
+                ("tier1", tier1_ratio, 2 if demo else int(tier1_max)),
+                ("tier2", tier2_ratio, 2 if demo else int(tier2_max)),
+            ):
+                if ratio >= 1.0:
+                    console.print(
+                        f"[#FFC107]提示: --{tier_name}-ratio 1.0 仍受 --{tier_name}-max {max_c} 限制；"
+                        f"若候选数超过该上限将被截断（日志会告警），全库打分表请依赖 --report-all[/]"
+                    )
 
     lib_ligands = {
         lid: registry.ligands[lid] for lid in prepared_lib.ligand_ids if lid in registry.ligands
     }
 
-    with ScreenProgressManager(console, is_interactive=False) as progress_mgr:
+    def _jsonl_sink(record: dict[str, Any]) -> None:
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+
+    with ScreenProgressManager(ui_out, is_interactive=False) as progress_mgr:
         runner = ScreeningRunner(
             config=config,
             receptor_pdbqt=rec_pdbqt,
@@ -1812,9 +1860,45 @@ def run_screen_headless(
             engine=resolved_engine,
             resume=resume_flag,
             cpu_per_job=cpu_per_job,
-            callback=progress_mgr.callback,
+            callback=None if machine_stdout else progress_mgr.callback,
+            event_sink=_jsonl_sink if jsonl_events else None,
+            fail_fast_on_anomaly=bool(fail_fast_on_anomaly),
         )
         report = runner.run()
+
+    fail_fast_info = getattr(getattr(runner, "_telemetry", None), "triggered_fail_fast", None)
+    if report.full_library_export_error:
+        rc_out = 1
+    elif fail_fast_info is not None:
+        rc_out = 3
+    else:
+        rc_out = 0
+
+    if json_output:
+        manifest_file = out_dir / "agent_manifest.json"
+        if manifest_file.is_file():
+            try:
+                manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                manifest_data = {}
+        else:
+            from ...analysis.telemetry import write_agent_manifest
+
+            _, manifest_data = write_agent_manifest(out_dir, report)
+        out_payload = {
+            "ok": rc_out == 0,
+            "exit_code": rc_out,
+            "triggered_fail_fast": fail_fast_info,
+            **manifest_data,
+        }
+        if not jsonl_events:
+            print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+        else:
+            _jsonl_sink({"event": "run.manifest", **out_payload})
+        return rc_out
+
+    if machine_stdout:
+        return rc_out
 
     leaderboard_panel = render_screening_leaderboard(
         report.candidates,
@@ -1824,6 +1908,12 @@ def run_screen_headless(
         out_dir=out_dir,
     )
     console.print(leaderboard_panel)
+    if fail_fast_info is not None:
+        console.print(
+            f"[bold #FF6B80]早停护栏触发 (--fail-fast-on-anomaly):[/] {fail_fast_info} "
+            f"(详见 {out_dir / 'agent_manifest.json'})"
+        )
+        return 3
     # P0a-2: the full-library table is a hard delivery requirement when requested.
     if report.full_library_export_error:
         console.print(
@@ -1841,8 +1931,8 @@ def run_screen_headless(
     )
     console.print(f"[bold #4EBA65]✓ 筛选完成![/bold #4EBA65] 产出目录: {out_dir}")
     console.print(
-        f"[dim]交付文件: funnel.csv · screening_results.csv · {_full_desc} · "
-        "funnel_by_chemotype.csv · conf.txt · receptor.pdbqt · poses/[/dim]"
+        f"[dim]交付文件: agent_manifest.json · live_telemetry.json · funnel.csv · screening_results.csv · "
+        f"{_full_desc} · funnel_by_chemotype.csv · conf.txt · receptor.pdbqt · poses/[/dim]"
     )
     return 0
 
@@ -2240,6 +2330,35 @@ def run_screen_headless(
     default=None,
     help="柔性侧链对接残基列表 (如 'A:181,A:247', 最多 10 个)",
 )
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    default=False,
+    help="以纯净 JSON 格式向 stdout 输出完整 agent_manifest 与诊断处方 (禁用终端 ANSI 进度面板)",
+)
+@click.option(
+    "--jsonl-events",
+    is_flag=True,
+    default=False,
+    help="运行期间向 stdout 流式输出逐行 JSONL 遥测与异常事件 (供外部 Agent 实时监控)",
+)
+@click.option(
+    "--fail-fast-on-anomaly",
+    is_flag=True,
+    default=False,
+    help="当早期样本 (≥50) 对接失败率 > 50% 时自动优雅早停并输出诊断处方 (退出码 3)",
+)
+@click.option(
+    "--scratch-policy",
+    type=click.Choice(SCRATCH_POLICIES, case_sensitive=False),
+    default=DEFAULT_SCRATCH_POLICY,
+    show_default=True,
+    help=(
+        "中间临时小文件治理策略: compact=流式归档 MODEL 1 至 intermediate_poses.jsonl.gz 并清理临时目录 (默认), "
+        "keep=保留全量 tier1/tier2 临时目录, purge=直接清理临时目录不写压缩归档"
+    ),
+)
 def screen_cli(
     receptor: Path | None,
     library: Path | None,
@@ -2293,18 +2412,52 @@ def screen_cli(
     tcm_track_quota: float | None,
     gpu_id: str | None,
     flex_residues: str | None,
+    json_output: bool,
+    jsonl_events: bool,
+    fail_fast_on_anomaly: bool,
+    scratch_policy: str,
 ) -> int:
     """Click entrypoint for `/screen` command."""
     try:
         if non_interactive and not demo:
             if not receptor:
-                console.print("[bold #FF6B80]错误: 非交互模式必须提供 --receptor 参数[/]")
+                if json_output:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "exit_code": 2,
+                                "error": "非交互模式必须提供 --receptor 参数",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    console.print("[bold #FF6B80]错误: 非交互模式必须提供 --receptor 参数[/]")
                 sys.exit(2)
             if not library:
-                console.print("[bold #FF6B80]错误: 非交互模式必须提供 --library 参数[/]")
+                if json_output:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "exit_code": 2,
+                                "error": "非交互模式必须提供 --library 参数",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    console.print("[bold #FF6B80]错误: 非交互模式必须提供 --library 参数[/]")
                 sys.exit(2)
 
-        if non_interactive or (receptor and library) or (demo and not sys.stdin.isatty()):
+        if (
+            non_interactive
+            or json_output
+            or jsonl_events
+            or (receptor and library)
+            or (demo and not sys.stdin.isatty())
+        ):
             rc = run_screen_headless(
                 receptor_path=receptor,
                 library_path=library,
@@ -2360,6 +2513,10 @@ def screen_cli(
                 tcm_track_quota=tcm_track_quota,
                 gpu_id=gpu_id,
                 flex_residues=flex_residues,
+                json_output=json_output,
+                jsonl_events=jsonl_events,
+                fail_fast_on_anomaly=fail_fast_on_anomaly,
+                scratch_policy=scratch_policy,
             )
             if rc != 0:
                 sys.exit(rc)
@@ -2404,6 +2561,7 @@ def screen_cli(
             tcm_track_quota=tcm_track_quota,
             gpu_id=gpu_id,
             flex_residues=flex_residues,
+            scratch_policy=scratch_policy,
         )
         if rc != 0:
             sys.exit(rc)

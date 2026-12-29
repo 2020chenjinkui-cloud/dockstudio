@@ -7,6 +7,7 @@ import {
   getAnalysis,
   getCrystalRmsd,
   getJob,
+  jobDeliveryZipUrl,
   listPreparedReceptors,
   reportUrl,
 } from '../../api';
@@ -358,8 +359,16 @@ export default function StepResults({ jobId, job, onJobUpdate }: StepResultsProp
 
         <CliCard request={job.request} flex={receptor?.parent_id != null} />
         <AiRescoreSection jobId={jobId} poseCount={result.poses.length} onTasks={setRescoreTasks} />
-        <div className="row">
-          <button className="primary" onClick={() => setReportOpen(true)}>
+        <div className="row export-actions">
+          <a
+            className="btn-link inline"
+            href={jobDeliveryZipUrl(jobId)}
+            title={t('delivery.downloadHint')}
+            download
+          >
+            {t('delivery.download')}
+          </a>
+          <button onClick={() => setReportOpen(true)}>
             {t('report.download')}
           </button>
           <a className="link-btn" href={reportUrl(jobId)} download>

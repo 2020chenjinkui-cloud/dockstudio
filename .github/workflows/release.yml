@@ -51,20 +51,23 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseBody: |
-            DockStudio 2.1.0：跨平台分子对接、虚拟筛选与 MD 质控桥接平台。
+            DockStudio 2.2.0：双轨离线交付、原生 MCP 与实时遥测、主动学习筛选、保守结晶水与多构象系综筛选平台。
 
-            **2.1.0 核心新增与升级**
-            - **HTVS 三级漏斗与 TCM 双轨**：支持 Vina / Smina / Uni-Dock GPU / GNINA CNN，糖苷自动水解衍生活性苷元与大环刚/柔分流，SILE/LE/LLE + 构象张力能（MMFF94s/OBC2）+ 多种子收敛 + OOD 感知 ECR 共识排序
-            - **质控与算法加固**：
-              - `PoseBusters` 严格真布尔校验（拒绝 `NaN`/字符串布尔值/缺失规则静默通过）
-              - RMSD 双向重原子图同构校验（`same_heavy_graph`）与最大两两 RMSD + 独立去重随机种子收敛判定
-              - 配体生理 pH 质子化邻位二胺抑制与 InChIKey 骨架/立体不变性守卫、非芳香环低能多构象采样、9 类共价弹头与 >=4 肽键多肽警示
-              - 同源结合位点序列比对 + Kabsch 叠合自动转移（`transfer_site_from_reference`）与 A/B/C/D 声明式可信度分层（`evaluate_docking_tier`）
-              - 受体口袋级 `SEQADV` 突变、`REMARK 465`/主链断点与 AlphaFold pLDDT 体检；PLIP 相对共晶/阳性对照残基与类型化 Tanimoto 重合度
-              - MD 导出受体前置物理门禁（`check_receptor_for_md`）+ 零依赖 Chodera (JCTC 2016) 自动平衡点/统计效率/有效样本数分析与多重复 95% CI
-            - **离线审阅与交付验收**：自包含 3Dmol 离线审阅报告（`dockstudio report --offline-viewer`）、跨晶体一致性矩阵（`cross-validate`）、`doctor` 环境诊断与 `verify` T1–T6 验收
+            **2.2.0 核心新增与升级**
+            - **双轨离线结果交付包 (`delivery-*.zip`)**：自包含离线 3Dmol.js 审阅报告（`scripts/backend*.spec` 打包 `resources/js` 与 `report_assets`）+ `tables/` + `raw/` 完整原始结构 + 机器可读 `manifest.json`（无新手 AI 教学向导）
+            - **Agent / MCP 生态与实时遥测**：
+              - 零依赖原生 JSON-RPC 2.0 MCP Server（`dockstudio mcp`，**16 个工具**，含 `dockstudio_screen_start` / `dockstudio_al_screen_start` / `dockstudio_ensemble_screen_start` 异步后台任务句柄、`dockstudio_task_status` 查询与 `dockstudio_task_cancel` 进程组取消）
+              - CLI 实时遥测 `live_telemetry.json`、`--jsonl-events`、`--fail-fast-on-anomaly`、`dockstudio inspect` 切片诊断与 `agent_manifest.json`
+            - **主动学习漏斗筛选 (`dockstudio al-screen`)**：纯 2D 惰性加载 + 按需 3D 制备、`TanimotoKernelGP` 精确核高斯过程代理模型（`--surrogate auto|tanimoto_gp|ridge`）、多目标惩罚打分（`--target affinity|sile|penalized`）与 `--resume` 断点续跑
+            - **受体保守水分子与多构象系综筛选**：
+              - `prep --keep-waters none|pocket|all|CHAIN:RESNUM` 保留中性 TIP3P 结晶水（严格置于蛋白极性氢门禁之后）
+              - `dockstudio ensemble-screen` 多构象一键编排：12 Å 口袋局部 Cα Kabsch 盒子自动映射 + 共享配体库 3D 准备 + Boltzmann 自由能融合（log-sum-exp）与选择性分类
+            - **3D 物理-AI 正交精修、存算压缩与架构重构**：
+              - `dockstudio refine` 正交共识与口袋约束松弛、真实 OpenMM-OBC2 诚实回退（不以 RDKit 冒充 OBC2）
+              - 中间构象拼接 gzip 归档（`--scratch-policy compact|keep|purge`）与 `verify --recalculate` T1/T2 确定性闭环
+              - 跨平台线程安全 `spawn` Stage-2 并发池，以及 `core/screen_runner.py` 5 模块解耦重构（6,647 → 2,276 行）
 
-            **验证实测**：核心质控回归 259 passed（含真实 Vina v1.2.7 / PoseBusters / PLIP），MKK4 `8YP5`/`3ALN` 正式数据集 CLI 全流程与真实 20 ns MD 轨迹实测通过。
+            **验证实测**：全量 88 个测试文件 1,248 passed / 24 skipped / 0 failed（含真实 Vina v1.2.7 / PoseBusters / PLIP），前端 vitest 98/98 passed + tsc 0 errors；实机 AutoDock Vina 1.2.7 四场景科研实测通过——MKK4 `8YP5` 主动学习 50% 算力（12/24）达到 Top-5 Recall 1.0、`1HSG` 保留 6 个口袋结晶水亲和力提升 `-0.632 kcal/mol`（`-11.379 → -12.011`）、`8YP5→3ALN` Kabsch 盒子映射误差 `0.000 Å`、MCP stdio 16 工具异步实测 `completed`（exit_code=0）。
 
   # Windows / macOS 仍需 GitHub-hosted runner（依赖账户 Actions 额度）
   desktop-installers:

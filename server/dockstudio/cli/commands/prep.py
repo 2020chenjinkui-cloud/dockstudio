@@ -11,7 +11,12 @@ from rich.text import Text
 from ...config import get_settings
 from ...models import Box
 from ...prep.ligand import prepare_ligand_from_file, prepare_ligand_from_smiles
-from ...prep.receptor import BAD_RES_BOX_SHELL_A, prepare_receptor
+from ...prep.receptor import (
+    BAD_RES_BOX_SHELL_A,
+    DEFAULT_WATER_MAX_BFACTOR,
+    DEFAULT_WATER_MIN_HBONDS,
+    prepare_receptor,
+)
 from ..ui import console, make_pane, prompt_path, select_one
 
 
@@ -73,6 +78,26 @@ def add_receptor_prep_args(parser: argparse.ArgumentParser) -> None:
         default="none",
         help="metal cofactor policy (writes receptor_cofactors.json and critical warnings)",
     )
+    g.add_argument(
+        "--keep-waters",
+        default="none",
+        metavar="POLICY",
+        help="conserved crystallographic water policy: none|pocket|all or explicit "
+        'CHAIN:RESNUM list (e.g. "A:324,A:332"); appended as neutral TIP3P OA+2xHD '
+        "after the protein HD gate",
+    )
+    g.add_argument(
+        "--water-max-bfactor",
+        type=float,
+        default=DEFAULT_WATER_MAX_BFACTOR,
+        help=f"maximum water B-factor for --keep-waters pocket/all (default {DEFAULT_WATER_MAX_BFACTOR:g})",
+    )
+    g.add_argument(
+        "--water-min-hbonds",
+        type=int,
+        default=DEFAULT_WATER_MIN_HBONDS,
+        help=f"minimum polar heavy-atom contacts (<=3.5 A) for --keep-waters pocket (default {DEFAULT_WATER_MIN_HBONDS})",
+    )
 
 
 def _parse_box(center: str | None, size: str | None) -> Box | None:
@@ -99,12 +124,17 @@ def receptor_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "strict_receptor": bool(getattr(args, "strict_receptor", True)),
         "chain": getattr(args, "chain", None),
         "keep_metals": getattr(args, "keep_metals", "none"),
+        "keep_waters": getattr(args, "keep_waters", "none"),
+        "water_max_bfactor": float(getattr(args, "water_max_bfactor", DEFAULT_WATER_MAX_BFACTOR)),
+        "water_min_hbonds": int(getattr(args, "water_min_hbonds", DEFAULT_WATER_MIN_HBONDS)),
     }
 
 
 def run_prep_receptor(
     pdb_path: Path,
     out_dir: Path | None = None,
+    *,
+    quiet: bool = False,
     **kwargs: Any,
 ) -> Any:
     """Non-interactive receptor preparation with the P0a-1 gates.
@@ -117,6 +147,9 @@ def run_prep_receptor(
     settings = get_settings()
     out_dir = out_dir or (settings.prepared_dir / "receptors")
     out_dir.mkdir(parents=True, exist_ok=True)
+    if quiet:
+        receptor = prepare_receptor(pdb_path.read_bytes(), pdb_path.name, out_dir, **kwargs)
+        return receptor
     with console.status(
         f"[bold #93A5FF]正在准备受体: {pdb_path.name} (加氢、去杂原子)...[/bold #93A5FF]"
     ):
@@ -137,6 +170,11 @@ def run_prep_receptor(
         content.append(f"• 组氨酸态 (-n): {receptor.his_states}\n", style="#B1B9F9")
     if receptor.altloc_resolved:
         content.append(f"• altloc 消歧: {', '.join(receptor.altloc_resolved)}\n", style="#B1B9F9")
+    if getattr(receptor, "kept_waters", None):
+        content.append(
+            f"• 保留结构水 (--keep-waters): {len(receptor.kept_waters)} 个\n",
+            style="#B1B9F9",
+        )
 
     if receptor.cocrystal_ligands:
         content.append(
@@ -169,6 +207,9 @@ def run_prep_receptor_interactive(
     allow_bad_res: bool = False,
     chain: str | None = None,
     keep_metals: str = "none",
+    keep_waters: str = "none",
+    water_max_bfactor: float = DEFAULT_WATER_MAX_BFACTOR,
+    water_min_hbonds: int = DEFAULT_WATER_MIN_HBONDS,
 ) -> tuple[Path, Any]:
     """Interactive receptor preparation wizard.
 
@@ -192,6 +233,9 @@ def run_prep_receptor_interactive(
         strict_receptor=strict_receptor,
         chain=chain,
         keep_metals=keep_metals,
+        keep_waters=keep_waters,
+        water_max_bfactor=water_max_bfactor,
+        water_min_hbonds=water_min_hbonds,
     )
     return pdb_path, receptor
 
@@ -243,3 +287,34 @@ def run_prep_ligand_interactive() -> tuple[str, Any]:
 
     console.print(make_pane("配体准备完成 (Ligand Prepared)", content))
     return ligand.name or "ligand", ligand
+
+
+def run_prep_ligand_headless(
+    *,
+    input_path: Path | None = None,
+    smiles: str | None = None,
+    name: str | None = None,
+    out_dir: Path | None = None,
+    quiet: bool = False,
+) -> Any:
+    """Non-interactive ligand preparation from a structure file or SMILES string."""
+    settings = get_settings()
+    target_out = out_dir or (settings.prepared_dir / "ligands")
+    target_out.mkdir(parents=True, exist_ok=True)
+    has_file = input_path is not None
+    has_smiles = bool(smiles and smiles.strip())
+    if has_file == has_smiles:
+        raise ValueError("prep ligand 非交互模式需且仅需提供 --input 文件或 --smiles 字符串之一")
+    if has_file:
+        assert input_path is not None
+        if not input_path.is_file():
+            raise FileNotFoundError(f"配体输入文件不存在: {input_path}")
+        ligand = prepare_ligand_from_file(input_path, target_out)
+    else:
+        ligand = prepare_ligand_from_smiles((smiles or "").strip(), name or "ligand", target_out)
+    if not quiet:
+        content = Text()
+        content.append(f"✓ 配体准备成功: {ligand.name or ligand.id}\n", style="bold #4EBA65")
+        content.append(f"• 生成 PDBQT: {ligand.pdbqt_path}\n", style="#FFFFFF")
+        console.print(make_pane("配体准备完成 (Ligand Prepared)", content))
+    return ligand

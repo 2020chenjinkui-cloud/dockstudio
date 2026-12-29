@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { batchResultsCsvUrl, getBatchResults } from '../../api';
+import { batchDeliveryZipUrl, batchResultsCsvUrl, getBatchResults } from '../../api';
 import { useI18n } from '../../i18n';
 import type { BatchResults } from '../../types';
 
@@ -45,9 +45,17 @@ export default function BatchPanel({ batchId, refreshKey = 0, onOpenJob }: Batch
       <div className="batch-toolbar">
         <h3 className="section-title">排行榜（按 top affinity 排序）</h3>
         <span className="batch-toolbar-actions">
-          <button onClick={() => void load()}>刷新</button>
-          <a className="btn-link small" href={batchResultsCsvUrl(batchId)} download>
-            导出 CSV
+          <button onClick={() => void load()}>{t('common.refresh')}</button>
+          <a
+            className="btn-link small"
+            href={batchDeliveryZipUrl(batchId)}
+            title={t('delivery.batchDownloadHint')}
+            download
+          >
+            {t('delivery.batchDownload')}
+          </a>
+          <a className="link-btn" href={batchResultsCsvUrl(batchId)} download>
+            {t('cmp.export')}
           </a>
         </span>
       </div>

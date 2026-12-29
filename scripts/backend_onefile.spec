@@ -35,6 +35,12 @@ a = Analysis(
     binaries=_ob_binaries,
     datas=[
         (str(ROOT / "resources" / "bin"), "resources/bin"),
+        # 离线 3Dmol.js 与离线审阅台模板资源，保证三端冻结安装包断网导出 HTML 3D 报告可用
+        (str(ROOT / "resources" / "js"), "resources/js"),
+        (
+            str(ROOT / "server" / "dockstudio" / "analysis" / "report_assets"),
+            "dockstudio/analysis/report_assets",
+        ),
         # 内置演示项目数据（1HSG 受体/配体/SMILES），冻结包里缺了 /api/demo/example 直接 500
         (str(ROOT / "server" / "dockstudio" / "demo_data"), "dockstudio/demo_data"),
         # Linux 上 PLIP 仍走隔离子进程；worker 是被按路径执行的脚本，必须作为 data 收集

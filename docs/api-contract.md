@@ -187,3 +187,24 @@ Body = `AiRescoreRequest {pose_indices?: int[], use_msa_server?: true}` → 202 
 
 ## 其他
 - Job 模型新增 `env`（EnvFingerprint：python/rdkit/meeko/openbabel/platform 版本）。
+
+
+---
+
+# v0.7 增量（2.1+：三端完整双层数据包交付）
+
+## 单任务完整交付包
+
+### GET /api/jobs/{jid}/delivery.zip
+→ `application/zip`（文件名 `delivery-job-<jid>.zip`）：
+- `manifest.json`：机器/Agent 直读总索引（schema 版本、参数、环境指纹、D9 双口径共晶 RMSD、AI 复核、`degradations` 降级账本、`data_dictionary` 与包内每文件 SHA256 清单）。
+- `README.md`：人类简洁结果总览。
+- `report/`：内联本地 `3Dmol-min.js` 的 100% 离线 `report.html`、便携相对路径 `inspect_poses.pml` 与 `diagrams/pose_*.svg`。
+- `tables/`：`UTF-8 with BOM` + `QUOTE_ALL` 标准表（`scores.csv`、`interactions.csv`、`posecheck.csv`，全部 ID 按字符串写出）。
+- `raw/`：`snapshot.json`、`events.jsonl`、`conf.txt`、`reproduce.sh`、`logs/engine.log`、`receptor/*`（含干净蛋白 PDB、PDBQT、共晶 SDF）与 `poses/*`（`ligand.pdbqt`、`out.pdbqt`、`pose_1..N.sdf`）。
+
+## 批量筛选完整交付包
+
+### GET /api/batches/{bid}/delivery.zip?top_n=20
+→ `application/zip`（文件名 `delivery-batch-<bid>.zip`）：
+- 包含顶层 `manifest.json`、`README.md`、离线暗色 Top-N 3D 审阅工作台 `report/hit_viewer.html` + `report/inspect_top_hits.pml`、全批次 `tables/batch_scores.csv` + Top-N `top_interactions.csv` / `top_posecheck.csv`，以及 `raw/` 下受体文件、事件流与各已完成任务的原始姿态和引擎日志。

@@ -145,9 +145,7 @@ def _run_posebusters(pose_sdf: Path, pose_index: int, protein_pdb: Path | None =
     ok = True
     if df is None or len(df) == 0 or not len(df.columns):
         raise ValueError("PoseBusters 返回空结果表")
-    expected_min = (
-        _POSEBUSTERS_MIN_RULES_DOCK if cond is not None else _POSEBUSTERS_MIN_RULES_MOL
-    )
+    expected_min = _POSEBUSTERS_MIN_RULES_DOCK if cond is not None else _POSEBUSTERS_MIN_RULES_MOL
     checks = extract_posebusters_checks(df.iloc[0], expected_min=expected_min)
     for rule, passed in checks.items():
         if not passed:

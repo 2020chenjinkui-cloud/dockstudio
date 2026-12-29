@@ -47,6 +47,13 @@ Molecular docking usually means juggling CLI tools, file-format converters and s
 - **`dockstudio audit` CLI** to inspect and re-verify audit bundles — agent/script friendly
 - Pinned dependency upper bounds (e.g. `rdkit<2026.4`) for cross-environment reproducibility
 
+### What's new in v2.2.0
+- **Dual-layer offline delivery bundle (`delivery-*.zip`)**: self-contained offline 3Dmol.js review report (bundled via `scripts/backend*.spec`), `tables/`, full `raw/` structures, and machine-readable `manifest.json`
+- **Agent / MCP ecosystem & live telemetry**: native zero-dependency JSON-RPC 2.0 MCP server (`dockstudio mcp`, **16 tools** incl. async `*_start`, `dockstudio_task_status`, `dockstudio_task_cancel`), `live_telemetry.json`, `--jsonl-events`, `--fail-fast-on-anomaly`, `dockstudio inspect`, and `agent_manifest.json`
+- **Active learning screening (`dockstudio al-screen`)**: pure-2D lazy pool loading with on-demand 3D prep, exact `TanimotoKernelGP` surrogate (`--surrogate auto|tanimoto_gp|ridge`), `--target affinity|sile|penalized`, and `--resume` checkpointing
+- **Conserved pocket waters (`prep --keep-waters`) & multi-conformation ensemble (`dockstudio ensemble-screen`)**: neutral TIP3P crystallographic waters (`none|pocket|all|CHAIN:RESNUM`), pocket-local 12 Å Cα Kabsch box mapping, shared library prep, and log-sum-exp Boltzmann ΔG fusion
+- **3D orthogonal refinement & storage compaction**: `dockstudio refine`, honest OpenMM-OBC2 fallback, concatenated gzip pose archives (`--scratch-policy compact|keep|purge`), `verify --recalculate` T1/T2 closure, cross-platform `spawn` Stage-2 pool, and 5-module `core/screen_runner.py` refactor
+
 ### Getting the right input data
 - In-app **input format guidance cards**: what a valid receptor PDB / ligand SDF / SMILES looks like
 - Source wizards pointing to **RCSB PDB**, **PubChem** and **ZINC** with step-by-step download instructions
@@ -117,7 +124,7 @@ docs/        Dev docs: API contract, audit schema, SDK, deploy, AI-agent guide
 
 ## Testing & QA
 
-- **123 backend tests** (pytest, incl. real-Vina end-to-end) + ruff lint
+- **1,248 backend tests** (pytest, 88 files, 24 skipped, incl. real-Vina end-to-end) + ruff lint/format
 - **98 frontend tests**
 - **Golden redocking regression** over 10 co-crystal targets (weekly self-hosted CI)
 - Installers are smoke-tested for real: silent NSIS install on Windows, DEB/AppImage on physical Linux machines

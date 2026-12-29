@@ -10,10 +10,13 @@ Implements the 5-step docking workflow in terminal with Claude Code design syste
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +93,7 @@ def _refresh_step_canvas(step: int, total_steps: int, step_title: str) -> None:
     if sys.stdout.isatty():
         sys.stdout.write("\033[2J\033[H")
         sys.stdout.flush()
-        console.print(make_header(version="2.1.0"))
+        console.print(make_header(version="2.2.0"))
         console.print(_render_wizard_header(step, total_steps, step_title))
         console.print()
 
@@ -386,3 +389,284 @@ def _display_results_and_qc(
             audit_path = run_dir / f"audit_{job.id}.zip"
             build_audit_zip(job, run_dir, [], audit_path)
             console.print(f"[bold #4EBA65]✓ 审计包已导出:[/bold #4EBA65] {audit_path}\n")
+
+
+def run_dock_headless(
+    *,
+    receptor_path: Path | None = None,
+    ligand_path: Path | None = None,
+    smiles: str | None = None,
+    ligand_name: str | None = None,
+    box_center_str: str | None = None,
+    box_size_str: str = "22.5,22.5,22.5",
+    autobox_cocrystal: bool = False,
+    autobox_pocket: bool = False,
+    engine_name: str = "vina",
+    scoring: str = "vina",
+    exhaustiveness: int = 8,
+    num_modes: int = 9,
+    seed: int | None = None,
+    cpu: int | None = None,
+    posecheck_gate: str = "error",
+    out_dir: Path | None = None,
+    demo: bool = False,
+    bundle: bool = False,
+    json_output: bool = False,
+) -> int:
+    """Non-interactive single-ligand docking & probe verification for autonomous Agents."""
+    from ...analysis.crystal import cocrystal_reference, pose_rmsd_series
+    from ...analysis.delivery import build_job_delivery_zip
+    from ...models import (
+        DockingError,
+        DockJobRequest,
+        EngineUnavailableError,
+        Job,
+        JobStatus,
+        PreparationError,
+        PreparedLigand,
+        PreparedReceptor,
+    )
+    from ...prep.ligand import prepare_ligand_from_file, prepare_ligand_from_smiles
+    from ...prep.receptor import prepare_receptor
+    from .screen import parse_box_coords
+
+    def _emit_err(code: int, message: str) -> int:
+        if json_output:
+            print(
+                json.dumps(
+                    {"ok": False, "exit_code": code, "error": message},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"dock 错误: {message}", file=sys.stderr)
+        return code
+
+    target_dir = (
+        Path(out_dir).expanduser().resolve()
+        if out_dir is not None
+        else Path(tempfile.mkdtemp(prefix="dockstudio_dock_"))
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if demo:
+        fixtures = Path(__file__).resolve().parents[3] / "tests" / "fixtures"
+        demo_dir = Path(__file__).resolve().parents[2] / "demo_data"
+        base_f = demo_dir if (demo_dir / "1HSG.pdb").is_file() else fixtures
+        receptor_path = receptor_path or (base_f / "1HSG.pdb")
+        if ligand_path is None and not (smiles and smiles.strip()):
+            smiles = (base_f / "indinavir_smiles.txt").read_text(encoding="utf-8").strip()
+            ligand_name = ligand_name or "indinavir"
+
+    if receptor_path is None or not Path(receptor_path).is_file():
+        return _emit_err(2, f"受体文件不存在或未提供: {receptor_path}")
+    rec_in = Path(receptor_path).expanduser().resolve()
+
+    try:
+        if rec_in.suffix.lower() == ".pdbqt":
+            rec_pdbqt = rec_in
+            rec_dir = rec_in.parent
+            protein_pdb = (
+                (rec_dir / "receptor_protein.pdb")
+                if (rec_dir / "receptor_protein.pdb").is_file()
+                else (
+                    (rec_dir / "receptor_clean.pdb")
+                    if (rec_dir / "receptor_clean.pdb").is_file()
+                    else None
+                )
+            )
+            receptor = PreparedReceptor(
+                id=rec_in.stem,
+                pdbqt_path=str(rec_pdbqt),
+                original_path=str(protein_pdb or rec_pdbqt),
+                chains=[],
+            )
+        else:
+            rec_prep_dir = target_dir / "_prepared" / "receptors"
+            rec_prep_dir.mkdir(parents=True, exist_ok=True)
+            receptor = prepare_receptor(rec_in.read_bytes(), rec_in.name, rec_prep_dir)
+            rec_pdbqt = Path(receptor.pdbqt_path)
+            rec_dir = rec_pdbqt.parent
+            protein_pdb = (
+                (rec_dir / "receptor_protein.pdb")
+                if (rec_dir / "receptor_protein.pdb").is_file()
+                else rec_in
+            )
+
+        crystal_ref, crystal_sdf = cocrystal_reference(rec_dir)
+
+        # Resolve ligand (file, smiles, or self-docking fallback onto extracted co-crystal SDF)
+        lig_prep_dir = target_dir / "_prepared" / "ligands"
+        lig_prep_dir.mkdir(parents=True, exist_ok=True)
+        if ligand_path is not None:
+            lig_in = Path(ligand_path).expanduser().resolve()
+            if not lig_in.is_file():
+                return _emit_err(2, f"配体文件不存在: {lig_in}")
+            if lig_in.suffix.lower() == ".pdbqt":
+                ligand = PreparedLigand(
+                    id=lig_in.stem,
+                    source="file",
+                    pdbqt_path=str(lig_in),
+                    name=ligand_name or lig_in.stem,
+                )
+            else:
+                ligand = prepare_ligand_from_file(lig_in, lig_prep_dir)
+                if ligand_name:
+                    ligand.name = ligand_name
+        elif smiles and smiles.strip():
+            ligand = prepare_ligand_from_smiles(
+                smiles.strip(), ligand_name or "probe_ligand", lig_prep_dir
+            )
+        elif autobox_cocrystal and crystal_sdf is not None:
+            ligand = prepare_ligand_from_file(crystal_sdf, lig_prep_dir)
+            ligand.name = ligand_name or (crystal_ref or "cocrystal")
+        else:
+            return _emit_err(
+                2,
+                "非交互对接必须提供 --ligand 文件、--smiles 字符串，或在含共晶配体的受体上指定 --autobox-cocrystal",
+            )
+
+        # Resolve search box
+        if box_center_str:
+            box = parse_box_coords(box_center_str, box_size_str)
+            box_source = "explicit"
+        elif (autobox_cocrystal or not autobox_pocket) and receptor.cocrystal_ligands:
+            c0 = receptor.cocrystal_ligands[0]
+            tmp_box = parse_box_coords("0,0,0", box_size_str)
+            box = Box(center=c0.center, size=tmp_box.size)
+            box_source = f"cocrystal:{c0.resname}:{c0.chain}"
+        elif autobox_pocket or protein_pdb is not None:
+            pockets = detect_pockets(protein_pdb or rec_pdbqt, top_n=1)
+            if not pockets:
+                return _emit_err(2, "未能在受体表面检测到可用口袋，请显式传入 --box-center")
+            box = Box(center=pockets[0].center, size=pockets[0].size)
+            box_source = f"detected_pocket:{pockets[0].id}"
+        else:
+            return _emit_err(2, "缺少搜索盒坐标，请传入 --box-center 或 --autobox-pocket")
+
+        engine = get_engine(engine_name)
+        if engine is None:
+            return _emit_err(2, f"未知对接引擎: {engine_name}")
+        ok, reason = engine.is_available()
+        if not ok:
+            raise EngineUnavailableError(reason or f"引擎不可用: {engine_name}")
+
+        eff_cpu = cpu or max(1, min(os.cpu_count() or 2, 8))
+        params = DockParams(
+            exhaustiveness=exhaustiveness,
+            num_modes=num_modes,
+            cpu=eff_cpu,
+            seed=seed,
+            scoring=scoring,
+        )
+
+        t0 = time.time()
+        result = engine.dock(
+            rec_pdbqt,
+            Path(ligand.pdbqt_path),
+            box,
+            params,
+            target_dir,
+        )
+        result.run_dir = str(target_dir)
+        pose_paths_opt = export_poses(
+            target_dir / "out.pdbqt",
+            target_dir,
+            gate=posecheck_gate,
+            reference_smiles=ligand.smiles,
+            reference_pose_path=ligand.pdbqt_path,
+        )
+        pose_paths: list[Path] = []
+        for pose, p_opt in zip(result.poses, pose_paths_opt, strict=False):
+            if p_opt is not None:
+                pose.file = str(p_opt)
+                pose_paths.append(p_opt)
+        elapsed = round(time.time() - t0, 3)
+
+        top_analysis = None
+        if protein_pdb is not None and pose_paths:
+            try:
+                top_analysis = analyze_pose(protein_pdb, pose_paths[0], target_dir, box=box)
+            except Exception:
+                top_analysis = None
+
+        crystal_payload: dict[str, Any] | None = None
+        if crystal_sdf is not None and pose_paths:
+            try:
+                series = pose_rmsd_series(crystal_sdf, pose_paths)
+                if series:
+                    best_r = min(
+                        (r for r in series.values() if r.inplace_rmsd is not None),
+                        key=lambda r: r.inplace_rmsd,
+                        default=None,
+                    )
+                    crystal_payload = {
+                        "reference": crystal_ref,
+                        "pose1": series[1].as_dict() if 1 in series else None,
+                        "best_inplace_rmsd": best_r.inplace_rmsd if best_r else None,
+                        "best_d9_status": best_r.d9_status() if best_r else "SKIP",
+                    }
+            except Exception:
+                crystal_payload = None
+
+        bundle_path: Path | None = None
+        if bundle:
+            job_obj = Job(
+                id=uuid.uuid4().hex[:8],
+                project_id="cli_dock",
+                status=JobStatus.completed,
+                request=DockJobRequest(
+                    engine=engine_name,
+                    receptor_id=str(receptor.id),
+                    ligand_id=str(ligand.id),
+                    box=box,
+                    params=params,
+                ),
+                result=result,
+                created_at=datetime.now(),
+            )
+            bundle_path = build_job_delivery_zip(
+                job_obj,
+                target_dir / "delivery.zip",
+                receptor=receptor,
+                ligand=ligand,
+                job_dir=target_dir,
+            )
+
+        payload = {
+            "ok": True,
+            "exit_code": 0,
+            "run_dir": str(target_dir),
+            "elapsed_seconds": elapsed,
+            "engine": result.engine,
+            "engine_version": result.engine_version,
+            "pose_order": result.pose_order,
+            "box_source": box_source,
+            "box": box.model_dump(mode="json"),
+            "params": params.model_dump(mode="json"),
+            "receptor_id": str(receptor.id),
+            "ligand_id": str(ligand.id),
+            "ligand_name": ligand.name,
+            "smiles": ligand.smiles,
+            "top_affinity_kcal_mol": result.top_affinity,
+            "n_poses": len(result.poses),
+            "poses": [p.model_dump(mode="json") for p in result.poses],
+            "top_pose_analysis": top_analysis.model_dump(mode="json") if top_analysis else None,
+            "cocrystal_d9": crystal_payload,
+            "delivery_zip": str(bundle_path) if bundle_path else None,
+        }
+        (target_dir / "dock_summary.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if json_output:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            console.print(
+                f"[bold #4EBA65]✓ 对接完成![/bold #4EBA65] top_affinity={result.top_affinity} kcal/mol "
+                f"· poses={len(result.poses)} · 目录: {target_dir}"
+            )
+        return 0
+    except (PreparationError, DockingError, EngineUnavailableError, ValueError) as exc:
+        return _emit_err(1, str(exc))

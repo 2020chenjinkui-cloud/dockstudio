@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -123,8 +124,41 @@ def build_engines_pane() -> Any:
     )
 
 
-def run_engines_command(include_header: bool = True) -> int:
+def collect_engines_probe() -> dict[str, Any]:
+    """Return a structured machine-readable snapshot of hardware and docking engines."""
+    settings = get_settings()
+    gpu = detect_gpu_info()
+    engine_items: list[dict[str, Any]] = []
+    for eng in available_engines():
+        ok, reason = eng.is_available()
+        engine_items.append(
+            {
+                **eng.manifest.model_dump(mode="json"),
+                "available": ok,
+                "unavailable_reason": reason,
+            }
+        )
+    try:
+        from ...analysis.ai_rescore import get_availability as get_boltz_availability
+
+        boltz_info = get_boltz_availability().model_dump(mode="json")
+    except Exception as exc:
+        boltz_info = {"available": False, "reason": str(exc), "mode": None}
+
+    return {
+        "cpu_count": os.cpu_count() or 1,
+        "gpu_info": gpu,
+        "data_dir": str(settings.data_dir),
+        "engines": engine_items,
+        "ai_rescore": {"name": "boltz-2", **boltz_info},
+    }
+
+
+def run_engines_command(include_header: bool = True, *, json_output: bool = False) -> int:
     """Inspect and display engines, hardware, and GPU availability."""
+    if json_output:
+        print(json.dumps(collect_engines_probe(), ensure_ascii=False, indent=2))
+        return 0
     gpu = detect_gpu_info()
     if include_header:
         console.print(make_header(gpu_info=gpu))

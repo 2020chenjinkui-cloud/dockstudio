@@ -63,9 +63,16 @@ def _bfactor(line: str) -> float | None:
         return None
 
 
-def _parse_header_seqadv_and_missing(lines: list[str]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, set[int]]]:
+def _parse_header_seqadv_and_missing(
+    lines: list[str],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, set[int]]]:
     """Extract experimental metadata, SEQADV engineering mutations, and REMARK 465 missing residues."""
-    header: dict[str, Any] = {"method": "", "resolution_A": None, "title": "", "is_predicted": False}
+    header: dict[str, Any] = {
+        "method": "",
+        "resolution_A": None,
+        "title": "",
+        "is_predicted": False,
+    }
     titles: list[str] = []
     seqadv: list[dict[str, Any]] = []
     missing_465: dict[str, set[int]] = {}
@@ -118,7 +125,14 @@ def _parse_header_seqadv_and_missing(lines: list[str]) -> tuple[dict[str, Any], 
     probe_txt = f"{header['title']} {header['method']}".upper()
     if any(
         tag in probe_txt
-        for tag in ("ALPHAFOLD", "PREDICTED", "THEORETICAL MODEL", "COMPUTED", "ROSETTAFOLD", "ESMFOLD")
+        for tag in (
+            "ALPHAFOLD",
+            "PREDICTED",
+            "THEORETICAL MODEL",
+            "COMPUTED",
+            "ROSETTAFOLD",
+            "ESMFOLD",
+        )
     ):
         header["is_predicted"] = True
     return header, seqadv, missing_465
@@ -214,7 +228,9 @@ def profile_receptor(
     critical = False
     for metal in metals:
         xyz = metal["xyz"]
-        coord = sorted({label for label, _ch, _rn, _an, pxyz, _bf in protein if _dist(xyz, pxyz) <= 2.8})
+        coord = sorted(
+            {label for label, _ch, _rn, _an, pxyz, _bf in protein if _dist(xyz, pxyz) <= 2.8}
+        )
         lig_d = min((_dist(xyz, a[4]) for a in het_atoms), default=None)
         box_d = _box_distance(xyz, box_center, box_size) if have_box else None
         in_pocket = bool(have_box and box_d is not None and box_d <= pocket_margin)
@@ -269,7 +285,12 @@ def profile_receptor(
     pocket_keys: set[tuple[str, int]] = set()
     if box_center is not None:
         for _label, ch, rn, _an, pxyz, _bf in protein:
-            if _dist(pxyz, box_center) <= pocket_radius or have_box and box_size is not None and _box_distance(pxyz, box_center, box_size) == 0.0:
+            if (
+                _dist(pxyz, box_center) <= pocket_radius
+                or have_box
+                and box_size is not None
+                and _box_distance(pxyz, box_center, box_size) == 0.0
+            ):
                 pocket_keys.add((ch, rn))
 
     pocket_mutations: list[dict[str, Any]] = []
@@ -300,9 +321,9 @@ def profile_receptor(
             n_xyz = backbone_cn[(ch, next_r)].get("N")
             cn_dist = _dist(c_xyz, n_xyz) if (c_xyz is not None and n_xyz is not None) else None
             has_465 = any(m in missing_465.get(ch, set()) for m in range(prev_r + 1, next_r))
-            is_break = (next_r > prev_r + 1 and (has_465 or (cn_dist is not None and cn_dist > 2.2))) or (
-                cn_dist is not None and cn_dist > 2.2
-            )
+            is_break = (
+                next_r > prev_r + 1 and (has_465 or (cn_dist is not None and cn_dist > 2.2))
+            ) or (cn_dist is not None and cn_dist > 2.2)
             near_pocket = bool(
                 pocket_keys and ((ch, prev_r) in pocket_keys or (ch, next_r) in pocket_keys)
             )
@@ -317,8 +338,12 @@ def profile_receptor(
                     }
                 )
     if pocket_breaks:
-        brk_txt = ", ".join(f"{b['chain']}:{b['after_resnum']}-{b['next_resnum']}" for b in pocket_breaks[:6])
-        warnings.append(f"POCKET_BACKBONE_BREAK: 口袋附近存在主链断点/缺失残基 ({brk_txt})，可能影响结合模式")
+        brk_txt = ", ".join(
+            f"{b['chain']}:{b['after_resnum']}-{b['next_resnum']}" for b in pocket_breaks[:6]
+        )
+        warnings.append(
+            f"POCKET_BACKBONE_BREAK: 口袋附近存在主链断点/缺失残基 ({brk_txt})，可能影响结合模式"
+        )
 
     pocket_mean_plddt: float | None = None
     if header["is_predicted"] and pocket_keys:
@@ -339,7 +364,12 @@ def profile_receptor(
                     f"LOW_POCKET_PLDDT: 预测结构口袋残基平均 pLDDT 为 {pocket_mean_plddt:.1f} (< 70)，局部可信度偏低"
                 )
 
-    has_warn = bool(metal_reports or pocket_mutations or pocket_breaks or (pocket_mean_plddt is not None and pocket_mean_plddt < 70.0))
+    has_warn = bool(
+        metal_reports
+        or pocket_mutations
+        or pocket_breaks
+        or (pocket_mean_plddt is not None and pocket_mean_plddt < 70.0)
+    )
     return {
         "source_pdb": path.name,
         "box": None if not have_box else {"center": list(box_center), "size": list(box_size)},

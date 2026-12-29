@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
 import pickle
+import queue
 import signal
 import struct
+import subprocess
+import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from multiprocessing.connection import wait as mp_wait
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rdkit import Chem
+from rdkit.Chem import rdMolDescriptors
 
 from ..core.orchestrator import PrepareRegistry
 from ..logging import get_logger
@@ -230,6 +237,10 @@ def _write_frame(fd: int, blob: bytes) -> None:
         view = view[written:]
 
 
+_DEFAULT_STAGE2_EMBED = _stage2_embed
+_DEFAULT_WRITE_FRAME = _write_frame
+
+
 def _stage2_child(mol: Chem.Mol, write_fd: int) -> None:  # pragma: no cover - child body
     """Child side of the fork+pipe watchdog: compute, write one frame, ``_exit``."""
     try:
@@ -404,8 +415,320 @@ def _fork_available() -> bool:
 
 
 def stage2_watchdog_available(prep_workers: int) -> bool:
-    """True when Stage 2 will actually run under a fork+timeout watchdog."""
-    return _fork_available() and max(1, int(prep_workers or 1)) > 1
+    """True when Stage 2 will actually run under a process+timeout watchdog.
+
+    Uses the thread-safe cross-platform ``spawn`` worker pool by default on
+    macOS, Linux, and Windows (legacy ``fork`` path is kept only when tests
+    monkeypatch ``_stage2_embed`` / ``_write_frame`` or when
+    ``DOCKSTUDIO_STAGE2_MODE=fork`` is set explicitly).
+    """
+    return max(1, int(prep_workers or 1)) > 1
+
+
+def _spawn_worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_root not in parts:
+        parts.insert(0, pkg_root)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+class _SpawnWorkerSlot:
+    """One persistent ``spawn`` worker subprocess with non-blocking frame decoding."""
+
+    def __init__(self, slot_id: int) -> None:
+        self.slot_id = slot_id
+        self.proc: subprocess.Popen[bytes] = subprocess.Popen(
+            [sys.executable, "-m", "dockstudio.prep.stage2_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_spawn_worker_env(),
+            bufsize=0,
+            start_new_session=(os.name == "posix"),
+        )
+        self.read_fd: int = self.proc.stdout.fileno() if self.proc.stdout is not None else -1
+        self._use_posix_nb = os.name == "posix" and self.read_fd >= 0
+        self._win_queue: queue.Queue[bytes | None] | None = None
+        self._reader_thread: threading.Thread | None = None
+        if self._use_posix_nb:
+            try:
+                os.set_blocking(self.read_fd, False)
+            except OSError:
+                self._use_posix_nb = False
+        if not self._use_posix_nb and self.proc.stdout is not None:
+            q: queue.Queue[bytes | None] = queue.Queue()
+            self._win_queue = q
+            stream = self.proc.stdout
+
+            def _pump() -> None:
+                try:
+                    while True:
+                        chunk = stream.read(1 << 16)
+                        if not chunk:
+                            break
+                        q.put(chunk)
+                except OSError:
+                    pass
+                finally:
+                    q.put(None)
+
+            t = threading.Thread(target=_pump, daemon=True, name=f"stage2-reader-{slot_id}")
+            t.start()
+            self._reader_thread = t
+
+        self.job_idx: int | None = None
+        self.label: str = ""
+        self.deadline: float | None = None
+        self.buf = bytearray()
+        self.eof = False
+        self.closed = False
+
+    @property
+    def busy(self) -> bool:
+        return self.job_idx is not None
+
+    def send_job(self, job_idx: int, mol: Chem.Mol, label: str, deadline: float | None) -> bool:
+        """Send one job frame to the worker. Returns False if the pipe is broken."""
+        if self.closed or self.proc.stdin is None:
+            return False
+        self.job_idx = job_idx
+        self.label = label
+        self.deadline = deadline
+        self.buf.clear()
+        self.eof = False
+        try:
+            blob = pickle.dumps(mol, protocol=pickle.HIGHEST_PROTOCOL)
+            frame = _STAGE2_FRAME_HEADER.pack(len(blob)) + blob
+            self.proc.stdin.write(frame)
+            self.proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            self.eof = True
+            return False
+
+    def clear_job(self) -> None:
+        self.job_idx = None
+        self.label = ""
+        self.deadline = None
+        self.buf.clear()
+
+    def _decode_current(self) -> tuple[str, Any] | None:
+        if len(self.buf) >= _STAGE2_FRAME_HEADER.size:
+            (length,) = _STAGE2_FRAME_HEADER.unpack_from(self.buf, 0)
+            if length > _STAGE2_MAX_FRAME_BYTES:
+                return (
+                    "error",
+                    (
+                        f"Stage-2 worker sent an implausible {length}-byte frame "
+                        "(corrupt or truncated write)"
+                    ),
+                )
+            end = _STAGE2_FRAME_HEADER.size + length
+            if len(self.buf) >= end:
+                blob = bytes(self.buf[_STAGE2_FRAME_HEADER.size : end])
+                del self.buf[:end]
+                try:
+                    kind, value = pickle.loads(blob)
+                except Exception as exc:
+                    return (
+                        "error",
+                        f"Stage-2 result could not be unpickled ({type(exc).__name__}: {exc})",
+                    )
+                if kind not in ("ok", "error"):
+                    return "error", f"Stage-2 worker reported unknown status {kind!r}"
+                return kind, value
+        if self.eof:
+            return (
+                "error",
+                (
+                    f"Stage-2 worker exited without a complete result "
+                    f"({len(self.buf)} byte(s) received)"
+                ),
+            )
+        return None
+
+    def poll_result(self) -> tuple[str, Any] | None:
+        """Non-blocking read + decode of the active job's response frame."""
+        if self._use_posix_nb and self.read_fd >= 0:
+            while True:
+                try:
+                    chunk = os.read(self.read_fd, 1 << 16)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    self.eof = True
+                    break
+                if not chunk:
+                    self.eof = True
+                    break
+                self.buf += chunk
+        elif self._win_queue is not None:
+            while True:
+                try:
+                    item = self._win_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    self.eof = True
+                    break
+                self.buf += item
+        return self._decode_current()
+
+    def close(self, *, force: bool = False) -> None:
+        """Shut down and reap the worker subprocess cleanly (no zombies/orphans)."""
+        if self.closed:
+            return
+        self.closed = True
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        if force and self.proc.poll() is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        try:
+            self.proc.wait(timeout=0.5 if not force else 2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix":
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.proc.stdout is not None:
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=0.2)
+
+
+def _run_stage2_spawn_pool(
+    jobs: list[tuple[Chem.Mol, str]],
+    workers: int,
+    timeout: float | None,
+) -> list[tuple[str, Any]]:
+    """Run Stage-2 jobs across persistent ``spawn`` worker subprocesses with watchdog."""
+    n = len(jobs)
+    results: list[tuple[str, Any]] = [("error", "Stage 2 job was never scheduled")] * n
+    max_slots = max(1, min(workers, n))
+    slots: list[_SpawnWorkerSlot] = []
+    next_idx = 0
+    n_timeout = 0
+    spawn_send_retries: dict[int, int] = {}
+
+    try:
+        while next_idx < n or any(s.busy for s in slots):
+            # Prune closed slots and spawn new ones up to max_slots while jobs remain
+            slots = [s for s in slots if not s.closed]
+            while next_idx < n and len(slots) < max_slots:
+                try:
+                    slots.append(_SpawnWorkerSlot(len(slots)))
+                except OSError as exc:
+                    mol, label = jobs[next_idx]
+                    log.error("spawn worker failed for %s: %s; running in-process", label, exc)
+                    try:
+                        results[next_idx] = ("ok", _stage2_embed(mol))
+                    except Exception as inner:
+                        results[next_idx] = ("error", f"{type(inner).__name__}: {inner}")
+                    next_idx += 1
+
+            # Dispatch pending jobs to idle slots
+            for s in slots:
+                if next_idx >= n:
+                    break
+                if not s.busy and not s.closed:
+                    mol, label = jobs[next_idx]
+                    deadline = None if timeout is None else time.monotonic() + timeout
+                    if s.send_job(next_idx, mol, label, deadline):
+                        next_idx += 1
+                    else:
+                        s.close(force=True)
+                        tries = spawn_send_retries.get(next_idx, 0) + 1
+                        spawn_send_retries[next_idx] = tries
+                        if tries >= 2:
+                            log.error(
+                                "Stage-2 spawn worker failed to accept %s after %d attempts",
+                                label,
+                                tries,
+                            )
+                            results[next_idx] = (
+                                "error",
+                                "Stage-2 spawn worker exited before accepting job",
+                            )
+                            next_idx += 1
+
+            busy_slots = [s for s in slots if s.busy and not s.closed]
+            if not busy_slots:
+                continue
+
+            deadlines = [s.deadline for s in busy_slots if s.deadline is not None]
+            if deadlines:
+                wait_for = max(0.0, min(deadlines) - time.monotonic())
+            else:
+                wait_for = 0.05
+
+            posix_fds = [s.read_fd for s in busy_slots if s._use_posix_nb and s.read_fd >= 0]
+            if len(posix_fds) == len(busy_slots):
+                mp_wait(posix_fds, timeout=wait_for)
+            else:
+                time.sleep(min(0.02, wait_for))
+
+            now = time.monotonic()
+            for s in busy_slots:
+                job_idx = s.job_idx
+                if job_idx is None:
+                    continue
+                outcome = s.poll_result()
+                if outcome is not None:
+                    kind, value = outcome
+                    results[job_idx] = (kind, value)
+                    s.clear_job()
+                    if s.eof or kind == "error" and "without a complete result" in str(value):
+                        s.close(force=True)
+                    continue
+                if s.deadline is not None and now >= s.deadline:
+                    log.warning(
+                        "Stage 2 watchdog: %s exceeded prep_timeout=%.1fs; spawn worker %d killed",
+                        s.label,
+                        timeout or 0.0,
+                        s.proc.pid,
+                    )
+                    s.close(force=True)
+                    results[job_idx] = ("timeout", None)
+                    n_timeout += 1
+    finally:
+        for s in slots:
+            s.close(force=False)
+        slots = []
+
+    if n_timeout:
+        log.warning(
+            "Stage 2 watchdog killed %d molecule(s) after prep_timeout=%.1fs (recorded as "
+            "prep_timeout, separate from prep_failed)",
+            n_timeout,
+            timeout or 0.0,
+        )
+    return results
 
 
 def _stamp_ph_provenance(qc_profile: Any, plan: dict[str, Any]) -> None:
@@ -442,13 +765,7 @@ def run_stage2_batch(
     if n == 0:
         return results
     workers = max(1, int(prep_workers or 1))
-    if workers <= 1 or not _fork_available():
-        if workers > 1:
-            log.warning(
-                "prep_workers=%d ignored: fork is unavailable on this platform; "
-                "Stage 2 runs serially WITHOUT a per-molecule timeout",
-                workers,
-            )
+    if workers <= 1:
         for idx, (mol, label) in enumerate(jobs):
             try:
                 results[idx] = ("ok", _stage2_embed(mol))
@@ -465,6 +782,14 @@ def run_stage2_batch(
             raw_timeout,
         )
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
+
+    use_legacy_fork = (
+        _stage2_embed is not _DEFAULT_STAGE2_EMBED
+        or _write_frame is not _DEFAULT_WRITE_FRAME
+        or os.environ.get("DOCKSTUDIO_STAGE2_MODE") == "fork"
+    ) and _fork_available()
+    if not use_legacy_fork:
+        return _run_stage2_spawn_pool(jobs, workers, timeout)
 
     slots: list[_Stage2Slot] = []
     next_idx = 0
@@ -1187,3 +1512,489 @@ def prepare_library(
         dedup_mode,
     )
     return lib
+
+
+# ---------------------------------------------------------------------------
+# Lazy 2D Pool & On-Demand 3D Preparation (P0-1 for Active Learning HTVS)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Pool2DEntry:
+    """One cleaned 2D ligand entry queued for optional on-demand 3D preparation."""
+
+    id: str
+    base_id: str
+    name: str
+    smiles: str
+    inchikey: str
+    derivative_type: Literal["original", "aglycone", "stereoisomer"] = "original"
+    is_glycoside: bool = False
+    parent_id: str | None = None
+    parent_ids: list[str] = field(default_factory=list)
+    parent_names: list[str] = field(default_factory=list)
+    source: Literal["file", "smiles"] = "smiles"
+    index: int = 0
+    raw_payload: str = ""
+    physiological_ph: float | None = DEFAULT_PHYSIOLOGICAL_PH
+    net_charge: int = 0
+    protonation_changes: list[dict[str, Any]] = field(default_factory=list)
+    mol_2d: Chem.Mol | None = None
+    heavy_atoms: int = 0
+    rotatable_bonds: int = 0
+
+
+@dataclass
+class Library2DPool:
+    """Result of pure-2D library cleaning, pH protonation, dedup & deterministic ID assignment."""
+
+    id: str
+    name: str
+    entries: list[Pool2DEntry]
+    n_raw: int
+    n_desalt_fail: int
+    n_dedup: int
+    n_chiral_fail: int
+    n_ready_2d: int
+    n_aglycone_generated: int
+    n_aglycone_merged: int
+    n_stereo_generated: int
+    dedup_mode: str
+    physiological_ph: float | None
+    tcm_mode: bool
+    failed: list[dict[str, Any]]
+    source_herbs: dict[str, list[str]]
+
+
+def _deterministic_base_id(key: str, used_ids: set[str]) -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+    if digest not in used_ids:
+        used_ids.add(digest)
+        return digest
+    suffix = 2
+    while f"{digest}_{suffix}" in used_ids:
+        suffix += 1
+    cand = f"{digest}_{suffix}"
+    used_ids.add(cand)
+    return cand
+
+
+def parse_library_2d_pool(
+    content: bytes,
+    filename: str,
+    *,
+    name: str | None = None,
+    tcm_mode: bool = False,
+    min_heavy: int = 3,
+    max_heavy: int = 120,
+    enumerate_stereo: bool = False,
+    dedup: str = "inchikey",
+    physiological_ph: float | None = DEFAULT_PHYSIOLOGICAL_PH,
+) -> Library2DPool:
+    """Parse and clean a ligand library purely in 2D (ZERO 3D embedding / PDBQT writes).
+
+    Assigns deterministic SHA256 8-char IDs so repeated runs and ``--resume``
+    checkpoints reference identical ligand identifiers without touching disk.
+    """
+    physiological_ph = validate_physiological_ph(physiological_ph)
+    dedup_mode = str(dedup or "inchikey").lower()
+    if dedup_mode not in ("inchikey", "none"):
+        raise PreparationError(f"不支持的 --dedup 取值: {dedup!r}（支持 inchikey|none）")
+
+    try:
+        text = content.decode("utf-8", errors="replace")
+    except Exception as exc:
+        raise PreparationError(f"无法解码库文件: {exc}") from exc
+
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".sdf":
+        raw_entries: list[tuple[int, str, str | None]] = list(_iter_sdf(text))
+    elif suffix == ".smi":
+        raw_entries = list(_iter_smi(text))
+    elif suffix == ".csv":
+        raw_entries = list(_iter_csv(text))
+    else:
+        raise PreparationError(f"不支持的库格式：{suffix or '<无扩展名>'}（支持 .sdf/.smi/.csv）。")
+
+    if not raw_entries:
+        raise PreparationError("库文件中没有可解析的配体条目。")
+    if len(raw_entries) > MAX_LIBRARY_SIZE:
+        raise PreparationError(
+            f"库条目数 {len(raw_entries)} 超过上限 {MAX_LIBRARY_SIZE}，请先拆分库文件。"
+        )
+
+    n_raw = len(raw_entries)
+    n_desalt_fail = 0
+    n_dedup = 0
+    n_chiral_fail = 0
+    n_ready_2d = 0
+    n_aglycone_merged = 0
+    n_stereo_generated = 0
+    failed: list[dict[str, Any]] = []
+    seen_inchikeys: dict[str, str] = {}
+    seen_aglycone_entries: dict[str, Pool2DEntry] = {}
+    source_herbs: dict[str, list[str]] = {}
+    used_base_ids: set[str] = set()
+    pool_entries: list[Pool2DEntry] = []
+
+    src_kind: Literal["file", "smiles"] = "file" if suffix == ".sdf" else "smiles"
+    pool_hash = hashlib.sha256(
+        content + f"|tcm={int(tcm_mode)}|ph={physiological_ph}|dedup={dedup_mode}".encode()
+    ).hexdigest()[:12]
+
+    for index, payload, entry_name in raw_entries:
+        mol: Chem.Mol | None = None
+        if suffix == ".sdf":
+            mol = Chem.MolFromMolBlock(payload, sanitize=False, removeHs=False)
+            if mol is not None:
+                try:
+                    mol.UpdatePropertyCache(strict=False)
+                    Chem.FastFindRings(mol)
+                    Chem.SanitizeMol(mol)
+                except Exception:
+                    mol = None
+        else:
+            payload_str = payload.strip()
+            if any(ch.isspace() for ch in payload_str):
+                payload_str = payload_str.split()[0]
+            mol = Chem.MolFromSmiles(payload_str)
+
+        if mol is None:
+            n_desalt_fail += 1
+            failed.append(
+                {
+                    "index": index,
+                    "smiles": payload[:120],
+                    "reason": "RDKit 无法解析分子结构",
+                }
+            )
+            continue
+
+        clean_mol, desalt_reason = desalt_and_filter(mol, min_heavy=min_heavy, max_heavy=max_heavy)
+        if clean_mol is None:
+            n_desalt_fail += 1
+            failed.append(
+                {
+                    "index": index,
+                    "smiles": payload[:120],
+                    "reason": desalt_reason or "脱盐或元素/尺寸过滤失败",
+                }
+            )
+            continue
+
+        protonation_changes: list[dict[str, Any]] = []
+        neutral_mol = clean_mol
+        try:
+            neutral_mol = standardize_tautomer_and_charge(clean_mol)
+            if physiological_ph is not None:
+                protonation_changes = _protonation_plan(neutral_mol, float(physiological_ph))
+                clean_mol = standardize_tautomer_and_charge(
+                    clean_mol, physiological_ph=physiological_ph
+                )
+            else:
+                clean_mol = neutral_mol
+        except Exception as exc:
+            log.warning("2D standardisation failed on entry %d: %s", index, exc)
+
+        try:
+            inchikey = Chem.MolToInchiKey(clean_mol)
+        except Exception:
+            inchikey = ""
+        if not inchikey:
+            inchikey = Chem.MolToSmiles(clean_mol)
+
+        herb_label = entry_name or f"entry_{index}"
+        if dedup_mode == "inchikey":
+            if inchikey in seen_inchikeys:
+                n_dedup += 1
+                source_herbs.setdefault(inchikey, []).append(herb_label)
+                continue
+            seen_inchikeys[inchikey] = f"entry_{index}"
+            source_herbs.setdefault(inchikey, []).append(herb_label)
+
+        isomers, chiral_ok = enumerate_stereoisomers_tcm(
+            clean_mol,
+            max_unspecified_centers=MAX_UNSPECIFIED_STEREO_CENTERS,
+            max_isomers=MAX_STEREO_ISOMERS,
+        )
+        if not chiral_ok and not _unassigned_centers_confined_to_aliphatic_ring(clean_mol):
+            n_chiral_fail += 1
+            failed.append(
+                {
+                    "index": index,
+                    "smiles": payload[:120],
+                    "reason": (
+                        f"未定义手性中心超过 {MAX_UNSPECIFIED_STEREO_CENTERS} 个，"
+                        "立体化学歧义过大已拦截"
+                    ),
+                }
+            )
+            continue
+        if isomers:
+            clean_mol = isomers[0]
+        extra_isomers = isomers[1:] if (enumerate_stereo and chiral_ok) else []
+
+        id_seed_key = inchikey if dedup_mode == "inchikey" else f"{inchikey}:{index}"
+        base_id = _deterministic_base_id(id_seed_key, used_base_ids)
+
+        is_glycoside = False
+        aglycone_mol: Chem.Mol | None = None
+        if tcm_mode:
+            try:
+                aglycone_mol, _ = deglycosylate_tcm_mol(clean_mol)
+                if aglycone_mol is not None:
+                    is_glycoside = True
+            except Exception as exc:
+                log.warning("2D deglycosylation error on entry %d: %s", index, exc)
+
+        primary_id = f"{base_id}_glycoside" if (tcm_mode and is_glycoside) else base_id
+        primary_name = entry_name or primary_id
+        net_charge = sum(a.GetFormalCharge() for a in clean_mol.GetAtoms())
+        primary_smiles = Chem.MolToSmiles(clean_mol)
+
+        pool_entries.append(
+            Pool2DEntry(
+                id=primary_id,
+                base_id=base_id,
+                name=primary_name,
+                smiles=primary_smiles,
+                inchikey=inchikey,
+                derivative_type="original",
+                is_glycoside=is_glycoside,
+                parent_id=None,
+                parent_ids=[],
+                parent_names=[],
+                source=src_kind,
+                index=index,
+                raw_payload=payload,
+                physiological_ph=physiological_ph,
+                net_charge=net_charge,
+                protonation_changes=[dict(c) for c in protonation_changes],
+                mol_2d=Chem.Mol(clean_mol),
+                heavy_atoms=int(clean_mol.GetNumHeavyAtoms()),
+                rotatable_bonds=int(rdMolDescriptors.CalcNumRotatableBonds(clean_mol)),
+            )
+        )
+        n_ready_2d += 1
+
+        if tcm_mode and is_glycoside and aglycone_mol is not None:
+            try:
+                agl_key = Chem.MolToInchiKey(aglycone_mol)
+            except Exception:
+                agl_key = Chem.MolToSmiles(aglycone_mol)
+            existing_agl = seen_aglycone_entries.get(agl_key) if agl_key else None
+            if existing_agl is not None:
+                n_aglycone_merged += 1
+                if primary_id not in existing_agl.parent_ids:
+                    existing_agl.parent_ids.append(primary_id)
+                if primary_name not in existing_agl.parent_names:
+                    existing_agl.parent_names.append(primary_name)
+            else:
+                agl_id = f"{base_id}_aglycone"
+                agl_name = f"{primary_name}_aglycone" if entry_name else agl_id
+                agl_entry = Pool2DEntry(
+                    id=agl_id,
+                    base_id=base_id,
+                    name=agl_name,
+                    smiles=Chem.MolToSmiles(aglycone_mol),
+                    inchikey=agl_key,
+                    derivative_type="aglycone",
+                    is_glycoside=False,
+                    parent_id=primary_id,
+                    parent_ids=[primary_id],
+                    parent_names=[primary_name],
+                    source="smiles",
+                    index=index,
+                    raw_payload=payload,
+                    physiological_ph=physiological_ph,
+                    net_charge=sum(a.GetFormalCharge() for a in aglycone_mol.GetAtoms()),
+                    protonation_changes=[dict(c) for c in protonation_changes],
+                    mol_2d=Chem.Mol(aglycone_mol),
+                    heavy_atoms=int(aglycone_mol.GetNumHeavyAtoms()),
+                    rotatable_bonds=int(rdMolDescriptors.CalcNumRotatableBonds(aglycone_mol)),
+                )
+                pool_entries.append(agl_entry)
+                if agl_key:
+                    seen_aglycone_entries[agl_key] = agl_entry
+
+        for stereo_idx, stereo_mol in enumerate(extra_isomers, start=1):
+            stereo_id = f"{base_id}_stereo{stereo_idx}"
+            stereo_name = f"{primary_name}_stereo{stereo_idx}"
+            try:
+                st_key = Chem.MolToInchiKey(stereo_mol)
+            except Exception:
+                st_key = Chem.MolToSmiles(stereo_mol)
+            pool_entries.append(
+                Pool2DEntry(
+                    id=stereo_id,
+                    base_id=base_id,
+                    name=stereo_name,
+                    smiles=Chem.MolToSmiles(stereo_mol),
+                    inchikey=st_key,
+                    derivative_type="stereoisomer",
+                    is_glycoside=False,
+                    parent_id=primary_id,
+                    parent_ids=[primary_id],
+                    parent_names=[primary_name],
+                    source="smiles",
+                    index=index,
+                    raw_payload=payload,
+                    physiological_ph=physiological_ph,
+                    net_charge=sum(a.GetFormalCharge() for a in stereo_mol.GetAtoms()),
+                    protonation_changes=[dict(c) for c in protonation_changes],
+                    mol_2d=Chem.Mol(stereo_mol),
+                    heavy_atoms=int(stereo_mol.GetNumHeavyAtoms()),
+                    rotatable_bonds=int(rdMolDescriptors.CalcNumRotatableBonds(stereo_mol)),
+                )
+            )
+            n_stereo_generated += 1
+
+    losses_2d = n_desalt_fail + n_dedup + n_chiral_fail
+    if n_raw - losses_2d != n_ready_2d:
+        raise PreparationError(
+            f"配体库 2D 阶段质量不守恒: raw={n_raw} - losses_2d={losses_2d} != ready_2d={n_ready_2d}"
+        )
+
+    return Library2DPool(
+        id=pool_hash,
+        name=name or Path(filename).stem,
+        entries=pool_entries,
+        n_raw=n_raw,
+        n_desalt_fail=n_desalt_fail,
+        n_dedup=n_dedup,
+        n_chiral_fail=n_chiral_fail,
+        n_ready_2d=n_ready_2d,
+        n_aglycone_generated=len(pool_entries) - n_ready_2d,
+        n_aglycone_merged=n_aglycone_merged,
+        n_stereo_generated=n_stereo_generated,
+        dedup_mode=dedup_mode,
+        physiological_ph=physiological_ph,
+        tcm_mode=bool(tcm_mode),
+        failed=failed,
+        source_herbs=source_herbs,
+    )
+
+
+def prepare_2d_batch_to_3d(
+    entries: Sequence[Pool2DEntry],
+    out_dir: Path,
+    *,
+    prep_workers: int = 1,
+    prep_timeout: float = DEFAULT_PREP_TIMEOUT_S,
+    macrocycle_mode: str = DEFAULT_MACROCYCLE_MODE,
+) -> tuple[dict[str, PreparedLigand], int, int, list[dict[str, Any]]]:
+    """Lazily run Stage-2 3D embedding + PDBQT writing for a selected subset of 2D entries.
+
+    Returns ``(prepared_map, n_prep_fail, n_prep_timeout, failed_records)``.
+    """
+    macrocycle_mode = normalize_macrocycle_mode(macrocycle_mode)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared_map: dict[str, PreparedLigand] = {}
+    failed_records: list[dict[str, Any]] = []
+    n_prep_fail = 0
+    n_prep_timeout = 0
+    if not entries:
+        return prepared_map, 0, 0, failed_records
+
+    stage2_jobs: list[tuple[Chem.Mol, str]] = []
+    valid_entries: list[Pool2DEntry] = []
+    for entry in entries:
+        mol = entry.mol_2d if entry.mol_2d is not None else Chem.MolFromSmiles(entry.smiles)
+        if mol is None:
+            n_prep_fail += 1
+            failed_records.append(
+                {
+                    "id": entry.id,
+                    "index": entry.index,
+                    "smiles": entry.raw_payload[:120] or entry.smiles[:120],
+                    "derivative_type": entry.derivative_type,
+                    "reason": "RDKit 无法从 2D 池条目重建分子对象",
+                    "bucket": "prep_failed",
+                }
+            )
+            continue
+        valid_entries.append(entry)
+        stage2_jobs.append(
+            (Chem.Mol(mol), f"entry {entry.index} {entry.derivative_type} {entry.id}")
+        )
+
+    if not stage2_jobs:
+        return prepared_map, n_prep_fail, n_prep_timeout, failed_records
+
+    stage2_results = run_stage2_batch(stage2_jobs, prep_workers, prep_timeout)
+    for entry, (kind, value) in zip(valid_entries, stage2_results, strict=True):
+        if kind == "timeout":
+            n_prep_timeout += 1
+            failed_records.append(
+                {
+                    "id": entry.id,
+                    "index": entry.index,
+                    "smiles": entry.raw_payload[:120] or entry.smiles[:120],
+                    "derivative_type": entry.derivative_type,
+                    "reason": (
+                        f"3D 构象生成超过 prep_timeout={prep_timeout:.1f}s 被 watchdog 终止 "
+                        "(prep_timeout, 与 prep_failed 分开计数)"
+                    ),
+                    "bucket": "prep_timeout",
+                }
+            )
+            continue
+        if kind == "error":
+            n_prep_fail += 1
+            failed_records.append(
+                {
+                    "id": entry.id,
+                    "index": entry.index,
+                    "smiles": entry.raw_payload[:120] or entry.smiles[:120],
+                    "derivative_type": entry.derivative_type,
+                    "reason": f"3D嵌入或PDBQT生成失败: {value}",
+                    "bucket": "prep_failed",
+                }
+            )
+            continue
+
+        mol_3d, min_energy, qc_profile = value
+        try:
+            qc_profile.derivative_type = entry.derivative_type
+            qc_profile.is_glycoside = entry.is_glycoside
+            if entry.parent_id:
+                qc_profile.parent_glycoside_id = entry.parent_id
+            _stamp_ph_provenance(
+                qc_profile,
+                {
+                    "physiological_ph": entry.physiological_ph,
+                    "net_charge": entry.net_charge,
+                    "protonation_changes": entry.protonation_changes,
+                },
+            )
+            ligand = _write_ligand(
+                mol_3d,
+                source=entry.source,
+                name=entry.name,
+                out_dir=out_dir,
+                qc_profile=qc_profile,
+                min_energy_kcal=min_energy,
+                derivative_type=entry.derivative_type,
+                parent_id=entry.parent_id,
+                ligand_id=entry.id,
+                macrocycle_mode=macrocycle_mode,
+            )
+            ligand.parent_ids = list(entry.parent_ids)
+            ligand.parent_names = list(entry.parent_names)
+            prepared_map[ligand.id] = ligand
+        except Exception as exc:
+            n_prep_fail += 1
+            failed_records.append(
+                {
+                    "id": entry.id,
+                    "index": entry.index,
+                    "smiles": entry.raw_payload[:120] or entry.smiles[:120],
+                    "derivative_type": entry.derivative_type,
+                    "reason": f"3D嵌入或PDBQT生成失败: {exc}",
+                    "bucket": "prep_failed",
+                }
+            )
+
+    return prepared_map, n_prep_fail, n_prep_timeout, failed_records

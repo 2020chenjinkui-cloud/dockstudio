@@ -133,10 +133,14 @@ const zh = {
   'demo.loading': '正在载入示例…',
   'demo.libraryLoad': '载入演示库（10 个常见药物）',
   'demo.libraryLoading': '正在解析演示库…',
-  // 截图与审计
+  // 截图、审计与完整交付包
   'shot.save': '保存图片',
   'audit.download': '审计包（zip）',
   'audit.events': '事件流（jsonl）',
+  'delivery.download': '导出完整交付包（zip）',
+  'delivery.downloadHint': '含离线 3D 报告、结构化 CSV 表、还原键级姿态 SDF、原始输入/日志与 manifest.json',
+  'delivery.batchDownload': '导出批量交付包（zip）',
+  'delivery.batchDownloadHint': '含离线 Top-N 3D 工作台、全批次打分/互作/质检表、原始结构与 manifest.json',
   // 共晶参考
   'crystal.th': 'RMSD vs crystal',
   'crystal.pass': '通过',
@@ -293,6 +297,12 @@ const en: Record<I18nKey, string> = {
   'shot.save': 'Save image',
   'audit.download': 'Audit bundle (zip)',
   'audit.events': 'Event stream (jsonl)',
+  'delivery.download': 'Export full bundle (zip)',
+  'delivery.downloadHint':
+    'Includes offline 3D report, structured CSV tables, restored pose SDFs, raw inputs/logs & manifest.json',
+  'delivery.batchDownload': 'Export batch bundle (zip)',
+  'delivery.batchDownloadHint':
+    'Includes offline Top-N 3D workbench, batch score/interaction/QC tables, raw files & manifest.json',
   'crystal.th': 'RMSD vs crystal',
   'crystal.pass': 'Pass',
   'crystal.note': 'Heavy-atom RMSD vs the cocrystal ligand; < 2 Å counts as a successful redock',

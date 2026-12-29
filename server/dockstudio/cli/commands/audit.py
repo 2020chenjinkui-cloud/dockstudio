@@ -190,6 +190,7 @@ def run_audit(job_id_or_path: str, options: dict[str, Any] | None = None) -> int
         2: Job not found or invalid path.
     """
     opts = options or {}
+    json_out = bool(opts.get("json", False))
     settings = get_settings()
     if "data_dir" in opts:
         settings = Settings(data_dir=Path(opts["data_dir"]))
@@ -197,11 +198,102 @@ def run_audit(job_id_or_path: str, options: dict[str, Any] | None = None) -> int
     job, job_dir, events, expected_hashes, project_name = resolve_job_data(job_id_or_path, settings)
 
     if job is None:
+        if json_out:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "target": job_id_or_path,
+                        "data_dir": str(settings.data_dir),
+                        "error": f"未找到任务: {job_id_or_path}",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
         console.print(
             f"\n[bold {COLOR_ERROR}]未找到任务:[/bold {COLOR_ERROR}] '{job_id_or_path}'\n"
             f"[dim]提示: 请确认 job_id 来自 /api/jobs 或项目目录，当前 data_dir={settings.data_dir}[/dim]\n"
         )
         return 2
+
+    if json_out:
+        req = job.request
+        target_files_j: dict[str, Path] = {}
+        if job_dir and job_dir.is_dir():
+            for f in job_dir.iterdir():
+                if f.is_file():
+                    target_files_j[f.name] = f
+                    target_files_j[f.stem] = f
+        rec_p = settings.prepared_dir / "receptors" / f"{req.receptor_id}.pdbqt"
+        if rec_p.is_file():
+            target_files_j.setdefault("receptor", rec_p)
+        lig_p = settings.prepared_dir / "ligands" / f"{req.ligand_id}.pdbqt"
+        if lig_p.is_file():
+            target_files_j.setdefault("ligand", lig_p)
+
+        checksums: list[dict[str, Any]] = []
+        tampered_j = False
+        verified_j = 0
+        for key, exp_hash in (expected_hashes or {}).items():
+            fp = (
+                target_files_j.get(key)
+                or target_files_j.get(f"{key}.pdbqt")
+                or target_files_j.get(f"{key}.pdb")
+            )
+            if fp and fp.is_file():
+                live = compute_sha256_chunked(fp)
+                matched = live.lower() == exp_hash.lower()
+                if matched:
+                    verified_j += 1
+                    st = "match"
+                else:
+                    tampered_j = True
+                    st = "mismatch"
+                checksums.append(
+                    {
+                        "key": key,
+                        "expected_sha256": exp_hash,
+                        "live_sha256": live,
+                        "status": st,
+                    }
+                )
+            else:
+                checksums.append(
+                    {
+                        "key": key,
+                        "expected_sha256": exp_hash,
+                        "live_sha256": None,
+                        "status": "missing_file",
+                    }
+                )
+        rc_j = 1 if tampered_j else 0
+        print(
+            json.dumps(
+                {
+                    "ok": not tampered_j,
+                    "exit_code": rc_j,
+                    "job_id": str(job.id),
+                    "project_id": str(job.project_id),
+                    "project_name": project_name,
+                    "status": job.status.value,
+                    "tampered": tampered_j,
+                    "verified_count": verified_j,
+                    "checksums": checksums,
+                    "env": job.env.model_dump(mode="json") if job.env else None,
+                    "request": req.model_dump(mode="json"),
+                    "top_affinity": job.result.top_affinity if job.result else None,
+                    "n_poses": len(job.result.poses) if (job.result and job.result.poses) else 0,
+                    "events_count": len(events),
+                    "events": events,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return rc_j
 
     # Top Banner
     console.print(make_header())

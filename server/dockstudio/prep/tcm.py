@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - standalone fallback
     def generate_seed(min_value: int = 1, max_value: int = 2**31 - 1) -> int:
         return secrets.randbelow(max_value - min_value + 1) + min_value
 
+
 try:
     from ..logging import get_logger
 
@@ -866,9 +867,7 @@ def validate_physiological_ph(ph: float | None, *, allow_none: bool = True) -> f
     if not math.isfinite(value):
         raise _ph_error(f"physiological_ph 必须是有限数值（收到 {value!r}）")
     if value < PH_MIN or value > PH_MAX:
-        raise _ph_error(
-            f"physiological_ph 必须落在 [{PH_MIN:g}, {PH_MAX:g}] 内（收到 {value:g}）"
-        )
+        raise _ph_error(f"physiological_ph 必须落在 [{PH_MIN:g}, {PH_MAX:g}] 内（收到 {value:g}）")
     return value
 
 
@@ -897,7 +896,10 @@ def _amine_basicity_score(mol: Chem.Mol, idx: int) -> int:
             if nb2.GetIsAromatic():
                 score -= 1
             for bond in nb2.GetBonds():
-                if bond.GetBondType() == Chem.BondType.DOUBLE and bond.GetOtherAtom(nb2).GetAtomicNum() == 8:
+                if (
+                    bond.GetBondType() == Chem.BondType.DOUBLE
+                    and bond.GetOtherAtom(nb2).GetAtomicNum() == 8
+                ):
                     score -= 2
     return score
 
@@ -1244,13 +1246,17 @@ def generate_ring_conformers(
     if not cids:
         params.useRandomCoords = True
         params.maxIterations = 50
-        cids = list(AllChem.EmbedMultipleConfs(work, numConfs=min(4, max(2, int(n_try))), params=params))
+        cids = list(
+            AllChem.EmbedMultipleConfs(work, numConfs=min(4, max(2, int(n_try))), params=params)
+        )
     if not cids:
         best_mol, _ = generate_conformers_and_min_energy(mol, seed=seed)
         return [best_mol], [0.0], ""
 
     if AllChem.MMFFHasAllMoleculeParams(work):
-        res = AllChem.MMFFOptimizeMoleculeConfs(work, numThreads=1, maxIters=1000, mmffVariant="MMFF94s")
+        res = AllChem.MMFFOptimizeMoleculeConfs(
+            work, numThreads=1, maxIters=1000, mmffVariant="MMFF94s"
+        )
     else:
         res = AllChem.UFFOptimizeMoleculeConfs(work, numThreads=1, maxIters=1000)
 

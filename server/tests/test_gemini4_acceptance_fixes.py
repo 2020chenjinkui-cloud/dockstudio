@@ -1532,6 +1532,18 @@ EXPECTED_HEADLESS_KWARGS = {
     "plip_tier3_top_n",
     "anchor_mode",
     "anchor_typed",
+    # P1.5 + P2 + Agent Telemetry flags forwarded verbatim to run_screen_headless:
+    "strain_solvent",
+    "anchor_motifs",
+    "ecr_profile",
+    "tcm_track",
+    "tcm_track_quota",
+    "gpu_id",
+    "flex_residues",
+    "json_output",
+    "jsonl_events",
+    "fail_fast_on_anomaly",
+    "scratch_policy",
 }
 
 

@@ -177,13 +177,21 @@ def detect_equilibration(
         "scan": "not_assessed",
         "scan_stride": None,
     }
-    if n < 10 or (base["sd"] is not None and base["sd"] < 1e-12) or (len(idx) > 1 and np.ptp(np.diff(idx)) > 0):
+    if (
+        n < 10
+        or (base["sd"] is not None and base["sd"] < 1e-12)
+        or (len(idx) > 1 and np.ptp(np.diff(idx)) > 0)
+    ):
         return base
     ts_arr: np.ndarray | None = None
     if time_ns is not None:
         ts_arr = np.asarray(time_ns, dtype=float)
         dt = np.diff(ts_arr[idx])
-        if np.any(~np.isfinite(dt)) or np.any(dt <= 0) or (len(dt) > 1 and not np.allclose(dt, dt[0], rtol=1e-4, atol=1e-9)):
+        if (
+            np.any(~np.isfinite(dt))
+            or np.any(dt <= 0)
+            or (len(dt) > 1 and not np.allclose(dt, dt[0], rtol=1e-4, atol=1e-9))
+        ):
             return base
 
     used_pymbar = False
@@ -232,7 +240,11 @@ def detect_equilibration(
     neff = len(y) / g
     se = sd_y / math.sqrt(neff) if neff > 0 else float("nan")
     t0_global = int(idx[t0])
-    t0_ns = round(float(ts_arr[t0_global]), 4) if (ts_arr is not None and math.isfinite(ts_arr[t0_global])) else None
+    t0_ns = (
+        round(float(ts_arr[t0_global]), 4)
+        if (ts_arr is not None and math.isfinite(ts_arr[t0_global]))
+        else None
+    )
     return {
         "t0_idx": t0_global,
         "t0_ns": t0_ns,
@@ -255,10 +267,24 @@ def aggregate_replicas(replica_means: Sequence[float]) -> dict[str, Any]:
     vals = [float(v) for v in replica_means if v is not None and math.isfinite(float(v))]
     n = len(vals)
     if n == 0:
-        return {"n_replicas": 0, "mean": None, "sd": None, "se": None, "ci95_low": None, "ci95_high": None}
+        return {
+            "n_replicas": 0,
+            "mean": None,
+            "sd": None,
+            "se": None,
+            "ci95_low": None,
+            "ci95_high": None,
+        }
     mean = float(np.mean(vals))
     if n == 1:
-        return {"n_replicas": 1, "mean": round(mean, 4), "sd": None, "se": None, "ci95_low": None, "ci95_high": None}
+        return {
+            "n_replicas": 1,
+            "mean": round(mean, 4),
+            "sd": None,
+            "se": None,
+            "ci95_low": None,
+            "ci95_high": None,
+        }
     sd = float(np.std(vals, ddof=1))
     se = sd / math.sqrt(n)
     t_crit = float(scipy_stats.t.ppf(0.975, df=n - 1))
@@ -357,13 +383,14 @@ def analyze_md(
                     bucket.append(value)
         equilibration: dict[str, Any] = {}
         ts_all = [
-            (val if (val := _float(row, "time_ns")) is not None else float("nan"))
-            for row in ts
+            (val if (val := _float(row, "time_ns")) is not None else float("nan")) for row in ts
         ]
         for col in ("prot_bb_rmsd_A", "lig_rmsd_A", "lig_pocket_rmsd_A", "prot_rg_A"):
             if col not in ts[0]:
                 continue
-            vals_all = [(_float(row, col) if _float(row, col) is not None else float("nan")) for row in ts]
+            vals_all = [
+                (_float(row, col) if _float(row, col) is not None else float("nan")) for row in ts
+            ]
             equilibration[col] = detect_equilibration(vals_all, ts_all)
 
         report.update(
