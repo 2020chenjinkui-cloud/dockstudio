@@ -264,7 +264,7 @@ def _refresh_screen_step(step: int, total_steps: int, step_title: str) -> None:
     if sys.stdout.isatty():
         sys.stdout.write("\033[2J\033[H")
         sys.stdout.flush()
-        console.print(make_header(version="2.2.0"))
+        console.print(make_header())
         console.print(_render_screen_stepper(step, total_steps, step_title))
         console.print()
 

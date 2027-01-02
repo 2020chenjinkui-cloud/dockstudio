@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import (
@@ -1370,10 +1372,202 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for unsub in unsubscribers:
                 unsub()
 
+    # ------------------------------------------------------------------
+    # Streamable HTTP MCP Endpoint (MCP 2025-03-26)
+    # ------------------------------------------------------------------
+    mcp_sessions: dict[str, str] = {}
+    _mcp_session_cap = 256
+    _loopback_hosts = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+    def _mcp_origin_allowed(request: Request) -> bool:
+        origin = (request.headers.get("origin") or "").strip()
+        if not origin:
+            return True
+        if origin in _ALLOWED_ORIGINS:
+            return True
+        parsed = urlparse(origin)
+        return parsed.scheme in ("http", "https") and parsed.hostname in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        )
+
+    def _mcp_auth_error(request: Request) -> JSONResponse | None:
+        if not _mcp_origin_allowed(request):
+            return _error(403, "Forbidden Origin for MCP endpoint")
+
+        expected_token = os.environ.get("DOCKSTUDIO_MCP_TOKEN", "").strip()
+        if expected_token:
+            auth_hdr = (request.headers.get("authorization") or "").strip()
+            if not auth_hdr.lower().startswith("bearer "):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing Bearer token for /mcp"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            supplied = auth_hdr[7:].strip()
+            if not hmac.compare_digest(supplied, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid Bearer token for /mcp"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return None
+
+        # Fail-closed when unauthenticated: only loopback direct connections unless explicitly opted in.
+        if os.environ.get("DOCKSTUDIO_MCP_ALLOW_UNAUTHENTICATED") == "1":
+            return None
+        forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+        if forwarded:
+            first_hop = forwarded.split(",", 1)[0].strip()
+            if first_hop not in _loopback_hosts:
+                return _error(
+                    403,
+                    "Remote /mcp requires DOCKSTUDIO_MCP_TOKEN (fail-closed for forwarded requests)",
+                )
+        client_host = (request.client.host if request.client else "").strip().lower()
+        if client_host and client_host not in _loopback_hosts:
+            return _error(
+                403,
+                "Remote /mcp requires DOCKSTUDIO_MCP_TOKEN (fail-closed for non-loopback clients)",
+            )
+        return None
+
+    def _record_mcp_session(sid: str) -> None:
+        if len(mcp_sessions) >= _mcp_session_cap and sid not in mcp_sessions:
+            oldest = next(iter(mcp_sessions))
+            mcp_sessions.pop(oldest, None)
+        mcp_sessions[sid] = datetime.now().isoformat(timespec="seconds")
+
+    @app.get("/api/mcp/health")
+    async def mcp_health(request: Request) -> Response:
+        auth_err = _mcp_auth_error(request)
+        if auth_err is not None:
+            return auth_err
+        from ..accel import accel_status
+        from ..core.agent_registry import allowed_roots_from_env
+        from ..mcp_server import MCP_TOOLS
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "server": "dockstudio-mcp",
+                "version": __version__,
+                "n_tools": len(MCP_TOOLS),
+                "auth_enabled": bool(os.environ.get("DOCKSTUDIO_MCP_TOKEN", "").strip()),
+                "sandbox_enabled": bool(allowed_roots_from_env()),
+                "active_sessions": len(mcp_sessions),
+                "accel": accel_status(),
+            }
+        )
+
+    @app.get("/mcp")
+    async def mcp_get(request: Request) -> Response:
+        auth_err = _mcp_auth_error(request)
+        if auth_err is not None:
+            return auth_err
+        return JSONResponse(
+            status_code=405,
+            content={"detail": "Use POST /mcp for JSON-RPC requests"},
+            headers={"Allow": "POST, DELETE"},
+        )
+
+    @app.delete("/mcp")
+    async def mcp_delete(request: Request) -> Response:
+        auth_err = _mcp_auth_error(request)
+        if auth_err is not None:
+            return auth_err
+        sid = (request.headers.get("mcp-session-id") or "").strip()
+        if sid:
+            mcp_sessions.pop(sid, None)
+        return Response(status_code=204)
+
+    @app.post("/mcp")
+    async def mcp_post(request: Request) -> Response:
+        auth_err = _mcp_auth_error(request)
+        if auth_err is not None:
+            return auth_err
+
+        raw_body = await request.body()
+        if not raw_body:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Empty JSON-RPC body"},
+                },
+            )
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                },
+            )
+
+        from ..mcp_server import handle_jsonrpc_message
+
+        sid = (request.headers.get("mcp-session-id") or "").strip()
+        if isinstance(payload, list):
+            if not payload:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid empty JSON-RPC batch"},
+                    },
+                )
+            responses = []
+            for item in payload:
+                if not isinstance(item, dict):
+                    responses.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+                        }
+                    )
+                    continue
+                if item.get("method") == "initialize" and not sid:
+                    sid = uuid.uuid4().hex
+                    _record_mcp_session(sid)
+                resp = await asyncio.to_thread(handle_jsonrpc_message, item)
+                if resp is not None:
+                    responses.append(resp)
+            if not responses:
+                return Response(status_code=202)
+            headers = {"Mcp-Session-Id": sid} if sid else {}
+            return JSONResponse(content=responses, headers=headers)
+
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+                },
+            )
+        if payload.get("method") == "initialize":
+            if not sid:
+                sid = uuid.uuid4().hex
+            _record_mcp_session(sid)
+        resp = await asyncio.to_thread(handle_jsonrpc_message, payload)
+        headers = {"Mcp-Session-Id": sid} if sid else {}
+        if resp is None:
+            return Response(status_code=202, headers=headers)
+        return JSONResponse(content=resp, headers=headers)
+
     return app
 
 
-def main() -> None:
+def main(host: str = "127.0.0.1", port: int = 8000, reload: bool = False) -> None:
     from ..core.lifecycle import acquire_single_instance_lock
 
     settings = get_settings()
@@ -1384,6 +1578,20 @@ def main() -> None:
             file=sys.stderr,
         )
         return
+    if host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get(
+        "DOCKSTUDIO_MCP_TOKEN", ""
+    ).strip():
+        print(
+            "WARNING: Binding to non-loopback host without DOCKSTUDIO_MCP_TOKEN; "
+            "/mcp will reject non-loopback requests until DOCKSTUDIO_MCP_TOKEN is set.",
+            file=sys.stderr,
+        )
     # Started from the FastAPI lifespan, after all application imports complete.
     os.environ["DOCKSTUDIO_ENABLE_WATCHDOG"] = "1"
-    uvicorn.run("dockstudio.api.app:create_app", factory=True, host="127.0.0.1", port=8000)
+    uvicorn.run(
+        "dockstudio.api.app:create_app",
+        factory=True,
+        host=host,
+        port=int(port),
+        reload=bool(reload),
+    )

@@ -338,13 +338,13 @@ def test_main_serve_command_mocked(monkeypatch: pytest.MonkeyPatch):
     """Test 3: Test main(['serve', '--port', '8000']) with mocked uvicorn/serve entrypoint."""
     serve_invoked = []
 
-    def mock_serve_main():
-        serve_invoked.append(True)
+    def mock_serve_main(host: str = "127.0.0.1", port: int = 8000, reload: bool = False):
+        serve_invoked.append((host, port, reload))
 
     monkeypatch.setattr("dockstudio.api.app.main", mock_serve_main)
     rc = main(["serve", "--port", "8000"])
     assert rc == 0
-    assert serve_invoked == [True]
+    assert serve_invoked == [("127.0.0.1", 8000, False)]
 
 
 def test_legacy_imports_backward_compatibility():

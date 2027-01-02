@@ -90,20 +90,28 @@ def resolve_job_data(
     """
     candidate = Path(job_id_or_path).expanduser().resolve()
 
-    # Case 1: Direct zip archive
+    # Case 1: Direct zip archive (supports both legacy root layout and v2.2 dual-layer raw/ layout)
     if candidate.is_file() and zipfile.is_zipfile(candidate):
         try:
             with zipfile.ZipFile(candidate) as zf:
                 namelist = set(zf.namelist())
-                if "snapshot.json" in namelist:
+                snap_member = next(
+                    (m for m in ("snapshot.json", "raw/snapshot.json") if m in namelist),
+                    None,
+                )
+                if snap_member is not None:
                     snapshot = json.loads(
-                        zf.read("snapshot.json").decode("utf-8", errors="replace")
+                        zf.read(snap_member).decode("utf-8", errors="replace")
                     )
                     job = Job.model_validate(snapshot["job"]) if "job" in snapshot else None
                     hashes = snapshot.get("inputs", {})
                     events = []
-                    if "events.jsonl" in namelist:
-                        raw_ev = zf.read("events.jsonl").decode("utf-8", errors="replace")
+                    ev_member = next(
+                        (m for m in ("events.jsonl", "raw/events.jsonl") if m in namelist),
+                        None,
+                    )
+                    if ev_member is not None:
+                        raw_ev = zf.read(ev_member).decode("utf-8", errors="replace")
                         for line in raw_ev.splitlines():
                             if line.strip():
                                 try:

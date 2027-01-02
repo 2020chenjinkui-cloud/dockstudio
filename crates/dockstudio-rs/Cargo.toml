@@ -1,0 +1,20 @@
+[package]
+name = "dockstudio-rs"
+version = "2.3.0"
+edition = "2021"
+description = "Zero-dependency optional Rust accelerator for DockStudio (C ABI + CLI)"
+
+[lib]
+name = "dockstudio_rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "dockstudio-fast"
+path = "src/bin/dockstudio_fast.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

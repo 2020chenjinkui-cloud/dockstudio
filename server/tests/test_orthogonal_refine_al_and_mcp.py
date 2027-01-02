@@ -456,7 +456,7 @@ def test_direction3_mcp_jsonrpc_stdio_both_framings_and_tool_execution(tmp_path:
     assert res_by_id[1]["result"]["protocolVersion"] == "2024-11-05"
     assert res_by_id[1]["result"]["serverInfo"]["name"] == "dockstudio-mcp"
     assert res_by_id[2]["result"] == {}
-    assert len(res_by_id[3]["result"]["tools"]) == len(MCP_TOOLS) == 16
+    assert len(res_by_id[3]["result"]["tools"]) == len(MCP_TOOLS) == 27
     assert len(res_by_id[4]["result"]["resources"]) >= 1
     dict_text = res_by_id[5]["result"]["contents"][0]["text"]
     assert "Crystal_Inplace_RMSD_A" in dict_text

@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
+from .. import __version__
 from ..config import Settings, get_settings
 from ..engines import available_engines
 from ..models import Box, DockParams
@@ -131,7 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="DockStudio: 面向无头 Linux 服务器与 SSH 终端的分子对接智能体 (CLI Terminal Agent)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-v", "--version", action="version", version="%(prog)s 2.2.0")
+    parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
 
     sub = parser.add_subparsers(dest="command", help="子命令清单")
 
@@ -556,6 +557,20 @@ def _build_parser() -> argparse.ArgumentParser:
     ens_p.add_argument("--plateau-patience", type=int, default=2, help="[al-screen] 早停耐心轮数")
     ens_p.add_argument("--json", action="store_true", help="输出纯净 JSON 结果")
 
+    # 21. estimate (v2.3 preflight screening estimator)
+    est_p = sub.add_parser(
+        "estimate",
+        help="快速 2D 预检与算力估算（化合物规模/化学型/受体阻塞项/推荐工作流与引擎）",
+    )
+    est_p.add_argument("-l", "--library", required=True, help="化合物库路径 (SMI/CSV/TSV/SDF)")
+    est_p.add_argument("-r", "--receptor", default=None, help="可选受体路径 (PDB/PDBQT/CIF)")
+    est_p.add_argument("--box-size", default="22.5,22.5,22.5", help="搜索盒尺寸 'sx,sy,sz'")
+    est_p.add_argument("-e", "--engine", default="auto", help="指定或自动选择引擎 (默认 auto)")
+    est_p.add_argument("--tcm-mode", action="store_true", default=True, help="启用中药糖苷双轨估算")
+    est_p.add_argument("--no-tcm-mode", action="store_true", help="关闭中药糖苷双轨估算")
+    est_p.add_argument("-c", "--cpu", type=int, default=4, help="预计使用的 CPU 核数 (默认 4)")
+    est_p.add_argument("--json", action="store_true", help="输出机器可读 JSON 格式")
+
     return parser
 
 
@@ -588,7 +603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "serve":
         from ..api.app import main as serve
 
-        serve()
+        serve(host=args.host, port=int(args.port), reload=bool(args.reload))
         return 0
 
     if args.command == "engines":
@@ -988,6 +1003,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             args_json=args.args,
             json_output=bool(args.json),
         )
+
+    if args.command == "estimate":
+        import json
+
+        from ..analysis.estimator import estimate_screening_plan
+
+        tcm = not bool(args.no_tcm_mode)
+        est = estimate_screening_plan(
+            library_path=Path(args.library),
+            receptor_path=Path(args.receptor) if args.receptor else None,
+            box_size=str(args.box_size),
+            engine=str(args.engine),
+            tcm_mode=tcm,
+            cpu=int(args.cpu),
+        )
+        if args.json:
+            print(json.dumps(est, ensure_ascii=False, indent=2))
+        else:
+            status = "READY" if est["ready"] else "BLOCKED"
+            print(
+                f"estimate [{status}]: records={est['library']['n_total_records']} "
+                f"effective_pool={est['effective_pool_estimate']} "
+                f"recommended={est['recommended_workflow']} ({est['recommended_engine']}) "
+                f"eta={est['estimated_runtime_minutes']['min']}-{est['estimated_runtime_minutes']['max']} min"
+            )
+            for b in est["blockers"]:
+                print(f"  [BLOCKER] {b}")
+            for w in est["warnings"]:
+                print(f"  [WARN] {w}")
+        return 0 if est["ready"] else 1
 
     if args.command == "ensemble-screen":
         from .commands.ensemble_screen import run_ensemble_screen_cli

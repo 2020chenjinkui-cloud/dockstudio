@@ -12,4 +12,6 @@ resources/bin/
 apps/desktop/src-tauri/target/
 apps/web/dist/
 .DS_Store
+._*
 apps/desktop/src-tauri/binaries/
+crates/dockstudio-rs/target/

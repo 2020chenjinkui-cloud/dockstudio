@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ...accel import accel_status
 from ...analysis.report import find_3dmol_bundle
 from ...engines import available_engines
 from ...engines.cuda_env import discover_nvidia_lib_dirs
@@ -122,6 +123,7 @@ def collect_doctor_checks() -> dict[str, Any]:
             "offline_3dmol_js": str(bundle_3dmol) if bundle_3dmol else None,
             "pymol_available": pymol_ok,
         },
+        "accelerator": accel_status(),
         "healthy": bool(vina_ok and rdkit_ok),
     }
 

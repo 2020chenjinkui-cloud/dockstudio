@@ -320,7 +320,7 @@ def test_p2_2_ensemble_screen_both_modes_and_mcp_16_tools(tmp_path: Path) -> Non
     assert (ens_al_dir / "ensemble_results.csv").is_file()
 
     # 3. MCP 16-tool contract & argv builder
-    assert len(MCP_TOOLS) == 16
+    assert len(MCP_TOOLS) == 27
     names = {t["name"] for t in MCP_TOOLS}
     assert {"dockstudio_ensemble_screen", "dockstudio_ensemble_screen_start"} <= names
     argv = _build_ensemble_screen_argv(

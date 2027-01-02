@@ -197,8 +197,14 @@ def maxmin_diversity_select(
         return []
 
     rng = np.random.default_rng(int(seed))
-    bit_counts = np.sum(bits_mat, axis=1)
     first = int(rng.integers(0, n))
+    from ..accel import maxmin_tanimoto_select as _rs_maxmin
+
+    rs_sel = _rs_maxmin(bits_mat, k, first)
+    if rs_sel is not None:
+        return rs_sel
+
+    bit_counts = np.sum(bits_mat, axis=1)
     selected = [first]
     min_dist = np.full(n, 2.0, dtype=np.float32)
     min_dist[first] = -1.0
@@ -400,16 +406,22 @@ class TanimotoGPSurrogate:
 
         a_fp = a[:, :fp_dim]
         b_fp = b[:, :fp_dim]
-        dot = a_fp @ b_fp.T
-        na = np.sum(a_fp * a_fp, axis=1, keepdims=True)
-        nb = np.sum(b_fp * b_fp, axis=1, keepdims=True).T
-        denom = na + nb - dot
-        both_zero = (na == 0.0) & (nb == 0.0)
-        k_tan = np.where(
-            denom > 0.0,
-            dot / np.maximum(denom, 1e-12),
-            np.where(both_zero, 1.0, 0.0),
-        )
+        k_tan: np.ndarray | None = None
+        if np.all((a_fp == 0.0) | (a_fp == 1.0)) and np.all((b_fp == 0.0) | (b_fp == 1.0)):
+            from ..accel import tanimoto_kernel_matrix as _rs_tan_kernel
+
+            k_tan = _rs_tan_kernel(a_fp, b_fp)
+        if k_tan is None:
+            dot = a_fp @ b_fp.T
+            na = np.sum(a_fp * a_fp, axis=1, keepdims=True)
+            nb = np.sum(b_fp * b_fp, axis=1, keepdims=True).T
+            denom = na + nb - dot
+            both_zero = (na == 0.0) & (nb == 0.0)
+            k_tan = np.where(
+                denom > 0.0,
+                dot / np.maximum(denom, 1e-12),
+                np.where(both_zero, 1.0, 0.0),
+            )
 
         if a.shape[1] > fp_dim and b.shape[1] > fp_dim:
             a_ex = a[:, fp_dim:]

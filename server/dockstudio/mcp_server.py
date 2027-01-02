@@ -18,26 +18,44 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__
+from .accel import accel_status
 from .analysis.delivery import DATA_DICTIONARY
+from .analysis.diagnostics import diagnose_screening_run
+from .analysis.estimator import estimate_screening_plan
+from .analysis.interactions import compare_pose_to_reference_interactions
 from .analysis.orthogonal_refine import refine_screening_run
-from .analysis.pockets import detect_pockets
+from .analysis.pockets import (
+    detect_pockets,
+    evaluate_docking_tier,
+    transfer_site_from_reference,
+)
 from .analysis.telemetry import SCREENING_DATA_DICTIONARY
+from .cli.commands.doctor import collect_doctor_checks
 from .cli.commands.inspect_run import inspect_screening_run
+from .core.agent_registry import (
+    AgentRegistry,
+    PathSandboxError,
+    validate_mcp_path,
+    validate_tool_arguments,
+)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
-MCP_TOOLS: tuple[dict[str, Any], ...] = (
+_RAW_MCP_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "dockstudio_engines",
         "description": "Probe CPU/GPU hardware and molecular docking engine availability (vina, smina, unidock, gnina, boltz).",
@@ -205,6 +223,10 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
                 "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
                 "resume": {"type": "boolean"},
+                "apply_remediation_from": {
+                    "type": "string",
+                    "description": "Optional prior run_dir whose diagnostics cli_overrides should be applied via safe allowlist.",
+                },
             },
             "required": ["receptor_path", "library_path", "out_dir"],
             "additionalProperties": False,
@@ -292,6 +314,14 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 "cpu_per_job": {"type": "integer", "default": 2, "minimum": 1},
                 "prep_workers": {"type": "integer", "default": 1, "minimum": 1},
                 "resume": {"type": "boolean"},
+                "gpu_id": {
+                    "type": "string",
+                    "description": "Optional GPU ID (e.g. '0' or 'auto') to acquire an exclusive SQLite lease lock.",
+                },
+                "apply_remediation_from": {
+                    "type": "string",
+                    "description": "Optional prior run_dir whose diagnostics cli_overrides should be applied via safe allowlist.",
+                },
             },
             "required": ["receptor_path", "library_path", "out_dir"],
             "additionalProperties": False,
@@ -336,6 +366,10 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "error"},
                 "plateau_patience": {"type": "integer", "default": 2, "minimum": 0},
                 "resume": {"type": "boolean", "default": False},
+                "gpu_id": {
+                    "type": "string",
+                    "description": "Optional GPU ID (e.g. '0' or 'auto') to acquire an exclusive SQLite lease lock.",
+                },
             },
             "required": ["receptor_path", "library_path", "out_dir", "box_center"],
             "additionalProperties": False,
@@ -598,12 +632,258 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "enum": ["auto", "tanimoto_gp", "ridge"],
                     "default": "auto",
                 },
+                "gpu_id": {
+                    "type": "string",
+                    "description": "Optional GPU ID (e.g. '0' or 'auto') to acquire an exclusive SQLite lease lock.",
+                },
             },
             "required": ["receptors", "library_path", "box_center", "out_dir"],
             "additionalProperties": False,
         },
     },
+    {
+        "name": "dockstudio_doctor",
+        "description": "Run read-only environment, GPU isolation, engine, scientific package, and Rust accelerator diagnostics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_audit",
+        "description": "Verify cryptographic SHA256 input checksums and JSONL event audit chain for a job ID, directory, or delivery ZIP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Job ID, run directory, or delivery ZIP archive path.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_estimate",
+        "description": "Fast 2D preflight screening estimator: profiles library chemotypes, receptor blockers, engine availability, runtime/disk estimates, and recommends dock/screen/al-screen.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "library_path": {"type": "string"},
+                "receptor_path": {"type": "string"},
+                "box_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "engine": {"type": "string", "default": "auto"},
+                "tcm_mode": {"type": "boolean", "default": True},
+                "cpu": {"type": "integer", "default": 4, "minimum": 1},
+            },
+            "required": ["library_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_task_list",
+        "description": "List persistent async tasks stored in SQLite (`agent_jobs.db`) together with active GPU lease locks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["running", "completed", "failed", "cancelled", "exited"],
+                },
+                "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_cross_validate",
+        "description": "Cross-validate rankings and affinity spreads across >=2 screening runs (e.g. dual-crystal or dual-engine consensus).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "runs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "description": "List of 'LABEL=PATH' screening run specs.",
+                },
+                "out_dir": {"type": "string"},
+                "top_n": {"type": "integer", "default": 20, "minimum": 1, "maximum": 500},
+                "max_spread": {"type": "number", "default": 2.0, "minimum": 0.0},
+            },
+            "required": ["runs", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_export_md",
+        "description": "Export a validated protein-ligand MD preparation bundle (with strict PoseCheck and receptor readiness gates).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "ligand_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "out_dir": {"type": "string"},
+                "chain": {"type": "string"},
+                "posecheck_gate": {"type": "string", "enum": ["error", "warn"], "default": "error"},
+            },
+            "required": ["receptor_path", "ligand_paths", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_md_analyze",
+        "description": "Run post-MD equilibration and pocket stability QC (Chodera equilibration detection, core/hinge RMSF/RMSD).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rmsf_path": {"type": "string"},
+                "timeseries_path": {"type": "string"},
+                "core": {"type": "string", "description": "Core residue range e.g. '10-250'."},
+                "exclude": {"type": "string", "description": "Excluded loop range e.g. '120-140'."},
+                "hinge": {"type": "string", "description": "Hinge/pocket residue range."},
+                "window": {"type": "string", "description": "Production window in ns e.g. '50-100'."},
+                "mapping_path": {"type": "string"},
+            },
+            "required": ["rmsf_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_report",
+        "description": "Build offline 3Dmol.js + 2D HTML review report bundle and optional PyMOL scripts from a screening run.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_dir": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "top_n": {"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
+                "cocrystal_path": {"type": "string"},
+                "receptor_path": {"type": "string"},
+                "cross_val_path": {"type": "string"},
+                "boltz_csv": {"type": "string"},
+                "boltz_dir": {"type": "string"},
+                "no_plip": {"type": "boolean", "default": False},
+                "no_2d": {"type": "boolean", "default": False},
+                "pse": {"type": "boolean", "default": False},
+            },
+            "required": ["run_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_transfer_site",
+        "description": "Transfer a curated binding site box from a homologous reference PDB onto a target PDB via NW alignment + Kabsch C-alpha superposition.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref_receptor_path": {"type": "string"},
+                "target_receptor_path": {"type": "string"},
+                "ref_center": {
+                    "type": "string",
+                    "description": "Reference pocket center 'x,y,z' in Å (optional if ref_ligand_resname is supplied).",
+                },
+                "ref_ligand_resname": {
+                    "type": "string",
+                    "description": "HETATM residue name in ref_receptor_path used to compute ref_center if omitted.",
+                },
+                "ref_size": {"type": "string", "default": "22.5,22.5,22.5"},
+                "pocket_radius": {"type": "number", "default": 12.0, "minimum": 4.0},
+                "max_ca_rmsd": {"type": "number", "default": 2.0, "minimum": 0.1},
+                "min_coverage": {"type": "number", "default": 0.70, "minimum": 0.1, "maximum": 1.0},
+            },
+            "required": ["ref_receptor_path", "target_receptor_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_evaluate_tier",
+        "description": "Evaluate declarative docking confidence tier (A/B/C/D site evidence -> high/medium/low/exploratory) from QC metrics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "evidence": {"type": "string", "enum": ["A", "B", "C", "D"]},
+                "metrics": {
+                    "type": "object",
+                    "description": "Optional dict containing protocol_rmsd, seed_max_rmsd, cross_score_rmsd, pose_valid, pocket_best_is_rank1, pocket_lead_kcal.",
+                    "additionalProperties": True,
+                },
+                "protocol_rmsd": {"type": "number"},
+                "seed_max_rmsd": {"type": "number"},
+                "cross_score_rmsd": {"type": "number"},
+                "pose_valid": {"type": "boolean"},
+                "pocket_best_is_rank1": {"type": "boolean"},
+                "pocket_lead_kcal": {"type": "number"},
+            },
+            "required": ["evidence"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dockstudio_interaction_tanimoto",
+        "description": "Compute residue-level and typed PLIP/builtin interaction fingerprint Tanimoto overlap between a docked pose SDF and a reference ligand SDF.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receptor_path": {"type": "string"},
+                "pose_sdf": {"type": "string"},
+                "ref_sdf": {"type": "string"},
+                "work_dir": {"type": "string"},
+                "use_plip": {"type": "boolean", "default": True},
+            },
+            "required": ["receptor_path", "pose_sdf", "ref_sdf"],
+            "additionalProperties": False,
+        },
+    },
 )
+
+
+def _enrich_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    name = tool["name"]
+    read_only = name in {
+        "dockstudio_engines",
+        "dockstudio_doctor",
+        "dockstudio_detect_pockets",
+        "dockstudio_estimate",
+        "dockstudio_inspect",
+        "dockstudio_verify",
+        "dockstudio_audit",
+        "dockstudio_task_status",
+        "dockstudio_task_list",
+        "dockstudio_transfer_site",
+        "dockstudio_evaluate_tier",
+    }
+    destructive = name in {"dockstudio_task_cancel"}
+    idempotent = read_only or name in {
+        "dockstudio_task_cancel",
+        "dockstudio_evaluate_tier",
+        "dockstudio_transfer_site",
+    }
+    enriched = dict(tool)
+    enriched["annotations"] = {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": False,
+    }
+    enriched["outputSchema"] = {
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+        },
+        "required": ["ok"],
+        "additionalProperties": True,
+    }
+    return enriched
+
+
+MCP_TOOLS: tuple[dict[str, Any], ...] = tuple(_enrich_tool_schema(t) for t in _RAW_MCP_TOOLS)
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
     {
@@ -612,6 +892,87 @@ MCP_RESOURCES: tuple[dict[str, Any], ...] = (
         "description": "Authoritative column contracts, null-vs-zero rules, and D9 in-place vs superposed RMSD definitions.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "dockstudio://system/accel-status",
+        "name": "DockStudio Rust Accelerator Status",
+        "description": "Runtime status of the optional native Rust C-ABI accelerator and pure-Python fallback.",
+        "mimeType": "application/json",
+    },
+)
+
+MCP_RESOURCE_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "uriTemplate": "dockstudio://tasks/{task_id}/manifest",
+        "name": "Task Run Manifest",
+        "description": "JSON manifest (agent_manifest.json / al_manifest.json / ensemble_manifest.json) for a persisted task_id.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "dockstudio://tasks/{task_id}/top/{n}",
+        "name": "Task Top-N Candidates",
+        "description": "Top-N candidate slice produced by dockstudio_inspect for a persisted task_id.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "dockstudio://tasks/{task_id}/ligand/{ligand_id}",
+        "name": "Task Ligand Trace",
+        "description": "Single-ligand funnel trace and metrics for a persisted task_id and ligand_id.",
+        "mimeType": "application/json",
+    },
+)
+
+MCP_PROMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "kinase_dual_crystal_sop",
+        "description": "Standard kinase dual-crystal (e.g. DFG-in/DFG-out or apo/holo) ensemble docking & cross-validation SOP.",
+        "arguments": [
+            {"name": "receptor_a", "description": "Reference crystal PDB path", "required": True},
+            {"name": "receptor_b", "description": "Secondary crystal PDB path", "required": True},
+            {"name": "library_path", "description": "Ligand library path (.smi/.sdf/.csv)", "required": True},
+            {"name": "box_center", "description": "Reference box center 'x,y,z'", "required": True},
+        ],
+    },
+    {
+        "name": "tcm_dual_track_screening_sop",
+        "description": "TCM natural-product dual-track (parent glycoside + derived aglycone) virtual screening workflow with scientific QC gates.",
+        "arguments": [
+            {"name": "receptor_path", "description": "Receptor PDB/PDBQT path", "required": True},
+            {"name": "library_path", "description": "TCM compound library path", "required": True},
+            {"name": "box_center", "description": "Pocket center 'x,y,z'", "required": True},
+        ],
+    },
+    {
+        "name": "diagnose_and_recover_sop",
+        "description": "Inspect a degraded or failed screening run, separate facts from inference, and launch an isolated auto-healed rerun.",
+        "arguments": [
+            {"name": "failed_run_dir", "description": "Previous screening output directory", "required": True},
+            {"name": "clean_out_dir", "description": "New clean output directory for recovery run", "required": True},
+        ],
+    },
+    {
+        "name": "homologous_site_transfer_sop",
+        "description": "Transfer a validated binding site from a homologous co-crystal structure and evaluate A/B/C/D docking confidence tier.",
+        "arguments": [
+            {"name": "ref_receptor_path", "description": "Homologous co-crystal PDB path", "required": True},
+            {"name": "target_receptor_path", "description": "Target receptor PDB path", "required": True},
+        ],
+    },
+)
+
+_SAFE_REMEDIATION_FLAGS: frozenset[str] = frozenset(
+    {
+        "--box-size",
+        "--tier1-exhaustiveness",
+        "--prep-timeout",
+        "--max-heavy",
+        "--anchor-mode",
+        "--no-gnina-rescore",
+        "--no-tcm-mode",
+        "--strain-solvent",
+        "--macrocycle-mode",
+        "--keep-metals",
+        "--keep-waters",
+    }
 )
 
 
@@ -824,28 +1185,218 @@ def _tail_lines(path: Path, n_lines: int) -> list[str]:
         return []
 
 
+def _parse_xyz_triplet(raw: str | list[float] | tuple[float, ...]) -> tuple[float, float, float]:
+    if isinstance(raw, (list, tuple)):
+        if len(raw) != 3:
+            raise ValueError(f"Expected 3 coordinates, got {raw!r}")
+        return (float(raw[0]), float(raw[1]), float(raw[2]))
+    parts = [float(p.strip()) for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 'x,y,z' coordinates, got {raw!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def _hetatm_centroid(pdb_path: Path, resname: str) -> tuple[float, float, float]:
+    target = resname.strip().upper()
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        if not line.startswith("HETATM") or len(line) < 54:
+            continue
+        if line[17:20].strip().upper() != target:
+            continue
+        try:
+            xs.append(float(line[30:38]))
+            ys.append(float(line[38:46]))
+            zs.append(float(line[46:54]))
+        except ValueError:
+            continue
+    if not xs:
+        raise ValueError(f"未在 {pdb_path.name} 中找到配体残基 {target!r} 的 HETATM 坐标")
+    n = float(len(xs))
+    return (sum(xs) / n, sum(ys) / n, sum(zs) / n)
+
+
+def _resolve_remediation_overrides(
+    prev_run_dir: Path, target_out_dir: Path
+) -> tuple[list[str], dict[str, Any]]:
+    prev_resolved = Path(prev_run_dir).expanduser().resolve()
+    target_resolved = Path(target_out_dir).expanduser().resolve()
+    diag = diagnose_screening_run(prev_resolved, pocket_probe=False)
+    findings = list(diag.get("findings") or [])
+    requires_clean = any(
+        bool((f.get("remediation") or {}).get("requires_clean_out_dir")) for f in findings
+    )
+    if requires_clean and target_resolved == prev_resolved:
+        raise ValueError(
+            "诊断处方要求使用全新的输出目录 (requires_clean_out_dir=true)，不能覆盖原失败目录"
+        )
+    merged: dict[str, Any] = {}
+    ignored: dict[str, Any] = {}
+    for finding in findings:
+        rem = finding.get("remediation") or {}
+        overrides = rem.get("cli_overrides") or {}
+        if not isinstance(overrides, dict):
+            continue
+        for flag, val in overrides.items():
+            if flag in _SAFE_REMEDIATION_FLAGS:
+                merged[flag] = val
+            else:
+                ignored[flag] = val
+
+    extra_argv: list[str] = []
+    for flag, val in merged.items():
+        if isinstance(val, bool):
+            if val:
+                extra_argv.append(flag)
+        elif val is not None and str(val).strip() != "":
+            extra_argv.extend([flag, str(val)])
+
+    return extra_argv, {
+        "source_run_dir": str(prev_resolved),
+        "health_status": diag.get("health_status"),
+        "applied_overrides": merged,
+        "ignored_overrides": ignored,
+    }
+
+
+def _render_prompt_messages(name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    if name == "kinase_dual_crystal_sop":
+        return [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Execute DockStudio kinase dual-crystal ensemble workflow with strict QC:\n"
+                        f"1. Call `dockstudio_doctor` and `dockstudio_estimate` for library={arguments.get('library_path', '<library_path>')} "
+                        f"and receptor={arguments.get('receptor_a', '<receptor_a>')}.\n"
+                        f"2. Run D9 co-crystal self-redocking on {arguments.get('receptor_a', '<receptor_a>')} and require in-place RMSD <= 2.0 Å.\n"
+                        f"3. Launch `dockstudio_ensemble_screen_start` across [{arguments.get('receptor_a', '<receptor_a>')}, "
+                        f"{arguments.get('receptor_b', '<receptor_b>')}] at box_center={arguments.get('box_center', '<box_center>')} with `gpu_id='auto'`.\n"
+                        "4. Poll `dockstudio_task_status`, inspect top hits via `dockstudio_inspect`, verify via `dockstudio_verify`, "
+                        "and generate offline review bundle via `dockstudio_report`. Remember: never treat null PLIP/CNN fields as 0."
+                    ),
+                },
+            }
+        ]
+    if name == "tcm_dual_track_screening_sop":
+        return [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Execute DockStudio TCM dual-track (parent glycoside + derived aglycone) virtual screening:\n"
+                        f"1. Run `dockstudio_estimate` with `tcm_mode=true` on library={arguments.get('library_path', '<library_path>')}, "
+                        f"receptor={arguments.get('receptor_path', '<receptor_path>')}.\n"
+                        f"2. If pool > 300 choose `dockstudio_al_screen_start`, else `dockstudio_screen_start` with `tcm_mode=true` and "
+                        f"box_center={arguments.get('box_center', '<box_center>')}.\n"
+                        "3. Check `funnel_by_chemotype` in `dockstudio_inspect(view='chemotypes')` and keep parent vs aglycone tracks separated.\n"
+                        "4. Verify top candidates with `dockstudio_verify`, `dockstudio_interaction_tanimoto`, and avoid ranking solely within the 0.40 kcal/mol Vina noise band."
+                    ),
+                },
+            }
+        ]
+    if name == "diagnose_and_recover_sop":
+        return [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Diagnose and recover a DockStudio screening run safely:\n"
+                        f"1. Call `dockstudio_inspect(run_dir={arguments.get('failed_run_dir', '<failed_run_dir>')!r}, view='diagnostics')`.\n"
+                        "2. Report observed `facts` separately from `diagnosis` and check `requires_clean_out_dir`.\n"
+                        f"3. Launch `dockstudio_screen_start` with `out_dir={arguments.get('clean_out_dir', '<clean_out_dir>')!r}` "
+                        f"and `apply_remediation_from={arguments.get('failed_run_dir', '<failed_run_dir>')!r}` — never overwrite the failed directory.\n"
+                        "4. Compare before/after funnel conservation via `dockstudio_verify`."
+                    ),
+                },
+            }
+        ]
+    if name == "homologous_site_transfer_sop":
+        return [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Transfer a curated binding site from a homologous crystal structure:\n"
+                        f"1. Call `dockstudio_transfer_site(ref_receptor_path={arguments.get('ref_receptor_path', '<ref>')!r}, "
+                        f"target_receptor_path={arguments.get('target_receptor_path', '<target>')!r})`.\n"
+                        "2. Require `accepted == true` (pocket Cα RMSD <= 2.0 Å and coverage >= 0.70).\n"
+                        "3. Call `dockstudio_evaluate_tier` with the resulting evidence grade ('A' when accepted, 'C' if falling back to `dockstudio_detect_pockets`).\n"
+                        "4. Report the exact transferred box center/size and confidence tier."
+                    ),
+                },
+            }
+        ]
+    raise KeyError(f"Unknown prompt: {name}")
+
+
 class McpTaskManager:
-    """Thread-safe async CLI task handle manager backed by ``mcp_task.json`` + ``mcp_task.log``."""
+    """Thread-safe async CLI task manager backed by SQLite ``agent_jobs.db`` + ``mcp_task.json``."""
 
     META_FILENAME = "mcp_task.json"
     LOG_FILENAME = "mcp_task.log"
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._registry = AgentRegistry(db_path=db_path)
+
+    @property
+    def registry(self) -> AgentRegistry:
+        return self._registry
 
     def _write_meta(self, meta_path: Path, meta: dict[str, Any]) -> None:
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = meta_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(meta_path)
 
-    def start_cli_task(self, command: str, cli_argv: list[str], run_dir: Path) -> dict[str, Any]:
+    def _persist(self, meta_path: Path, meta: dict[str, Any]) -> None:
+        with contextlib.suppress(OSError):
+            self._write_meta(meta_path, meta)
+        with contextlib.suppress(Exception):
+            self._registry.upsert_task(meta)
+
+    def start_cli_task(
+        self,
+        command: str,
+        cli_argv: list[str],
+        run_dir: Path,
+        *,
+        gpu_id: str | None = None,
+    ) -> dict[str, Any]:
         run_dir = Path(run_dir).expanduser().resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         task_id = uuid.uuid4().hex[:12]
+
+        acquired_gpu: str | None = None
+        if gpu_id is not None and str(gpu_id).strip() != "":
+            ok_lease, chosen, holder = self._registry.acquire_gpu_lease(
+                str(gpu_id).strip(), task_id, os.getpid()
+            )
+            if not ok_lease or chosen is None:
+                return {
+                    "ok": False,
+                    "code": "GPU_LEASE_BUSY",
+                    "error": f"GPU 租约忙，无法启动任务 (requested gpu_id={gpu_id!r})",
+                    "lease_holder": holder,
+                }
+            acquired_gpu = chosen
+
         meta_path = run_dir / self.META_FILENAME
         log_path = run_dir / self.LOG_FILENAME
         log_fh = log_path.open("wb")
+        child_env = _subprocess_env()
+        if acquired_gpu is not None:
+            child_env["CUDA_VISIBLE_DEVICES"] = acquired_gpu
         full_cmd = [
             sys.executable,
             "-c",
@@ -858,12 +1409,17 @@ class McpTaskManager:
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                env=_subprocess_env(),
+                env=child_env,
                 start_new_session=(os.name == "posix"),
             )
         except Exception:
             log_fh.close()
+            if acquired_gpu is not None:
+                self._registry.release_gpu_lease(task_id)
             raise
+
+        if acquired_gpu is not None:
+            self._registry.update_gpu_lease_pid(acquired_gpu, task_id, proc.pid)
 
         meta = {
             "task_id": task_id,
@@ -874,11 +1430,12 @@ class McpTaskManager:
             "run_dir": str(run_dir),
             "meta_path": str(meta_path),
             "log_path": str(log_path),
+            "gpu_id": acquired_gpu,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "ended_at": None,
             "exit_code": None,
         }
-        self._write_meta(meta_path, meta)
+        self._persist(meta_path, meta)
         with self._lock:
             self._tasks[task_id] = {
                 "proc": proc,
@@ -902,12 +1459,55 @@ class McpTaskManager:
                 for entry in self._tasks.values():
                     if entry["run_dir"] == resolved:
                         return entry, dict(entry["meta"]), resolved
+        # Persistent SQLite lookup (survives server restarts!)
+        if task_id:
+            db_meta = self._registry.get_task(task_id)
+            if db_meta is not None and db_meta.get("run_dir"):
+                return None, db_meta, Path(db_meta["run_dir"]).expanduser().resolve()
         if run_dir:
             resolved = Path(run_dir).expanduser().resolve()
+            db_meta = self._registry.find_by_run_dir(resolved)
+            if db_meta is not None:
+                return None, db_meta, resolved
             meta = _read_json_if_exists(resolved / self.META_FILENAME)
             if meta is not None:
                 return None, meta, resolved
         return None, None, None
+
+    def _reconcile_status(
+        self,
+        entry: dict[str, Any] | None,
+        meta: dict[str, Any],
+        resolved_dir: Path,
+    ) -> dict[str, Any]:
+        meta_path = resolved_dir / self.META_FILENAME
+        if entry is not None:
+            proc: subprocess.Popen[bytes] = entry["proc"]
+            rc = proc.poll()
+            if rc is not None and entry["meta"]["status"] == "running":
+                entry["meta"]["exit_code"] = rc
+                entry["meta"]["status"] = "completed" if rc == 0 else "failed"
+                entry["meta"]["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                try:
+                    entry["log_fh"].close()
+                except OSError:
+                    pass
+                self._persist(meta_path, entry["meta"])
+                self._registry.release_gpu_lease(str(entry["meta"]["task_id"]))
+            return dict(entry["meta"])
+
+        if meta.get("status") == "running" and not _pid_is_alive(meta.get("pid")):
+            has_done = (
+                (resolved_dir / "al_manifest.json").is_file()
+                or (resolved_dir / "agent_manifest.json").is_file()
+                or (resolved_dir / "ensemble_manifest.json").is_file()
+            )
+            meta["status"] = "completed" if has_done else "exited"
+            meta["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._persist(meta_path, meta)
+            if meta.get("task_id"):
+                self._registry.release_gpu_lease(str(meta["task_id"]))
+        return meta
 
     def get_status(
         self,
@@ -925,36 +1525,9 @@ class McpTaskManager:
                 "error": f"未找到任务 (task_id={task_id!r}, run_dir={run_dir!r})",
             }
 
-        meta_path = resolved_dir / self.META_FILENAME
+        meta = self._reconcile_status(entry, meta, resolved_dir)
         log_path = resolved_dir / self.LOG_FILENAME
-        changed = False
-        if entry is not None:
-            proc: subprocess.Popen[bytes] = entry["proc"]
-            rc = proc.poll()
-            if rc is not None and entry["meta"]["status"] == "running":
-                entry["meta"]["exit_code"] = rc
-                entry["meta"]["status"] = "completed" if rc == 0 else "failed"
-                entry["meta"]["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                try:
-                    entry["log_fh"].close()
-                except OSError:
-                    pass
-                self._write_meta(meta_path, entry["meta"])
-                changed = True
-            meta = dict(entry["meta"])
-        elif meta.get("status") == "running" and not _pid_is_alive(meta.get("pid")):
-            # External/post-restart reconciliation
-            has_done = (
-                (resolved_dir / "al_manifest.json").is_file()
-                or (resolved_dir / "agent_manifest.json").is_file()
-                or (resolved_dir / "ensemble_manifest.json").is_file()
-            )
-            meta["status"] = "completed" if has_done else "exited"
-            meta["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self._write_meta(meta_path, meta)
-            changed = True
 
-        _ = changed
         al_ckpt_path = resolved_dir / "al_checkpoint.jsonl"
         al_progress: dict[str, Any] | None = None
         if al_ckpt_path.is_file():
@@ -989,6 +1562,31 @@ class McpTaskManager:
             "log_tail": _tail_lines(log_path, int(tail_lines)),
         }
 
+    def list_tasks(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> tuple[bool, dict[str, Any]]:
+        rows = self._registry.list_tasks(status=status, limit=limit)
+        reconciled: list[dict[str, Any]] = []
+        for row in rows:
+            tid = str(row.get("task_id") or "")
+            rdir = Path(str(row.get("run_dir") or "")).expanduser().resolve()
+            with self._lock:
+                entry = self._tasks.get(tid)
+            updated = self._reconcile_status(entry, dict(row), rdir)
+            if status and updated.get("status") != status:
+                continue
+            reconciled.append(updated)
+        return True, {
+            "ok": True,
+            "db_path": str(self._registry.db_path),
+            "n_tasks": len(reconciled),
+            "tasks": reconciled,
+            "gpu_leases": self._registry.list_gpu_leases(),
+        }
+
     def cancel(
         self,
         *,
@@ -1020,14 +1618,16 @@ class McpTaskManager:
                 entry["meta"]["status"] = "cancelled"
                 entry["meta"]["exit_code"] = exit_code
                 entry["meta"]["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                self._write_meta(resolved_dir / self.META_FILENAME, entry["meta"])
+                self._persist(resolved_dir / self.META_FILENAME, entry["meta"])
             meta = dict(entry["meta"])
         elif not already_done and pid > 0 and _pid_is_alive(pid):
             self._terminate_pid_group(pid)
             meta["status"] = "cancelled"
             meta["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self._write_meta(resolved_dir / self.META_FILENAME, meta)
+            self._persist(resolved_dir / self.META_FILENAME, meta)
 
+        if meta.get("task_id"):
+            self._registry.release_gpu_lease(str(meta["task_id"]))
         return True, {"ok": True, "already_finished": already_done, **meta}
 
     @staticmethod
@@ -1109,7 +1709,93 @@ def dispatch_mcp_tool(
     err_sink = io.StringIO()
 
     try:
+        validate_tool_arguments(name, args)
+    except PathSandboxError as exc:
+        return False, {"ok": False, "code": "PATH_SANDBOX_VIOLATION", "error": str(exc)}
+
+    try:
         with contextlib.redirect_stdout(err_sink), contextlib.redirect_stderr(err_sink):
+            if name == "dockstudio_doctor":
+                report = collect_doctor_checks()
+                report["accelerator"] = accel_status()
+                return True, {"ok": True, **report}
+
+            if name == "dockstudio_estimate":
+                est = estimate_screening_plan(
+                    library_path=Path(str(args["library_path"])).expanduser().resolve(),
+                    receptor_path=Path(str(args["receptor_path"])).expanduser().resolve()
+                    if args.get("receptor_path")
+                    else None,
+                    box_size=str(args.get("box_size", "22.5,22.5,22.5")),
+                    engine=str(args.get("engine", "auto")),
+                    tcm_mode=bool(args.get("tcm_mode", True)),
+                    cpu=int(args.get("cpu", 4)),
+                )
+                return bool(est.get("ready", True)), est
+
+            if name == "dockstudio_transfer_site":
+                ref_p = Path(str(args["ref_receptor_path"])).expanduser().resolve()
+                tgt_p = Path(str(args["target_receptor_path"])).expanduser().resolve()
+                if not ref_p.is_file():
+                    return False, {"ok": False, "error": f"参考受体文件不存在: {ref_p}"}
+                if not tgt_p.is_file():
+                    return False, {"ok": False, "error": f"目标受体文件不存在: {tgt_p}"}
+                if args.get("ref_center"):
+                    ref_center = _parse_xyz_triplet(args["ref_center"])
+                elif args.get("ref_ligand_resname"):
+                    ref_center = _hetatm_centroid(ref_p, str(args["ref_ligand_resname"]))
+                else:
+                    return False, {
+                        "ok": False,
+                        "error": "必须提供 ref_center 或 ref_ligand_resname",
+                    }
+                ref_size = _parse_xyz_triplet(args.get("ref_size", "22.5,22.5,22.5"))
+                tr = transfer_site_from_reference(
+                    tgt_p,
+                    ref_p,
+                    ref_center,
+                    ref_size=ref_size,
+                    pocket_radius=float(args.get("pocket_radius", 12.0)),
+                    max_ca_rmsd=float(args.get("max_ca_rmsd", 2.0)),
+                    min_coverage=float(args.get("min_coverage", 0.70)),
+                )
+                if tr.get("box") is not None:
+                    tr["box"] = tr["box"].model_dump(mode="json")
+                return True, {"ok": True, **tr}
+
+            if name == "dockstudio_evaluate_tier":
+                metrics = dict(args.get("metrics") or {})
+                for alias in (
+                    "protocol_rmsd",
+                    "seed_max_rmsd",
+                    "cross_score_rmsd",
+                    "pose_valid",
+                    "pocket_best_is_rank1",
+                    "pocket_lead_kcal",
+                ):
+                    if alias in args and args[alias] is not None:
+                        metrics[alias] = args[alias]
+                tier = evaluate_docking_tier(args["evidence"], metrics=metrics)
+                return True, {"ok": True, **tier}
+
+            if name == "dockstudio_interaction_tanimoto":
+                rec_p = Path(str(args["receptor_path"])).expanduser().resolve()
+                pose_p = Path(str(args["pose_sdf"])).expanduser().resolve()
+                ref_p = Path(str(args["ref_sdf"])).expanduser().resolve()
+                use_plip = bool(args.get("use_plip", True))
+                if args.get("work_dir"):
+                    wd = Path(str(args["work_dir"])).expanduser().resolve()
+                    wd.mkdir(parents=True, exist_ok=True)
+                    ov = compare_pose_to_reference_interactions(
+                        rec_p, pose_p, ref_p, wd, use_plip=use_plip
+                    )
+                else:
+                    with tempfile.TemporaryDirectory(prefix="dockstudio_itan_") as tmp:
+                        ov = compare_pose_to_reference_interactions(
+                            rec_p, pose_p, ref_p, Path(tmp), use_plip=use_plip
+                        )
+                return True, {"ok": True, **ov}
+
             if name == "dockstudio_detect_pockets":
                 rec_p = Path(str(args["receptor_path"])).expanduser().resolve()
                 if not rec_p.is_file():
@@ -1231,7 +1917,15 @@ def dispatch_mcp_tool(
 
         if name == "dockstudio_screen":
             cmd = _build_screen_argv(args)
+            remediation_info: dict[str, Any] | None = None
+            if args.get("apply_remediation_from"):
+                extra, remediation_info = _resolve_remediation_overrides(
+                    Path(str(args["apply_remediation_from"])), Path(str(args["out_dir"]))
+                )
+                cmd.extend(extra)
             rc, data = _run_cli_json_captured(cmd)
+            if remediation_info is not None and isinstance(data, dict):
+                data["applied_remediation"] = remediation_info
             return rc == 0, data
 
         if name == "dockstudio_al_screen":
@@ -1246,18 +1940,116 @@ def dispatch_mcp_tool(
 
         if name == "dockstudio_ensemble_screen_start":
             cmd = _build_ensemble_screen_argv(args)
-            info = TASK_MANAGER.start_cli_task("ensemble-screen", cmd, Path(str(args["out_dir"])))
-            return True, info
+            info = TASK_MANAGER.start_cli_task(
+                "ensemble-screen",
+                cmd,
+                Path(str(args["out_dir"])),
+                gpu_id=args.get("gpu_id"),
+            )
+            return bool(info.get("ok", False)), info
 
         if name == "dockstudio_screen_start":
             cmd = _build_screen_argv(args)
-            info = TASK_MANAGER.start_cli_task("screen", cmd, Path(str(args["out_dir"])))
-            return True, info
+            remediation_info = None
+            if args.get("apply_remediation_from"):
+                extra, remediation_info = _resolve_remediation_overrides(
+                    Path(str(args["apply_remediation_from"])), Path(str(args["out_dir"]))
+                )
+                cmd.extend(extra)
+            info = TASK_MANAGER.start_cli_task(
+                "screen",
+                cmd,
+                Path(str(args["out_dir"])),
+                gpu_id=args.get("gpu_id"),
+            )
+            if remediation_info is not None:
+                info["applied_remediation"] = remediation_info
+            return bool(info.get("ok", False)), info
 
         if name == "dockstudio_al_screen_start":
             cmd = _build_al_screen_argv(args)
-            info = TASK_MANAGER.start_cli_task("al-screen", cmd, Path(str(args["out_dir"])))
-            return True, info
+            info = TASK_MANAGER.start_cli_task(
+                "al-screen",
+                cmd,
+                Path(str(args["out_dir"])),
+                gpu_id=args.get("gpu_id"),
+            )
+            return bool(info.get("ok", False)), info
+
+        if name == "dockstudio_task_list":
+            return TASK_MANAGER.list_tasks(
+                status=args.get("status"),
+                limit=int(args.get("limit", 50)),
+            )
+
+        if name == "dockstudio_audit":
+            rc, data = _run_cli_json_captured(["audit", str(args["path"]), "--json"])
+            return rc == 0, data
+
+        if name == "dockstudio_cross_validate":
+            cmd = ["cross-validate"]
+            for spec in args.get("runs") or []:
+                cmd.extend(["--run", str(spec)])
+            cmd.extend(["--out", str(args["out_dir"]), "--json"])
+            if args.get("top_n") is not None:
+                cmd.extend(["--top-n", str(int(args["top_n"]))])
+            if args.get("max_spread") is not None:
+                cmd.extend(["--max-spread", str(float(args["max_spread"]))])
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_export_md":
+            cmd = ["export-md", "--receptor", str(args["receptor_path"]), "--ligands"]
+            cmd.extend(str(p) for p in (args.get("ligand_paths") or []))
+            cmd.extend(["--out", str(args["out_dir"]), "--json"])
+            if args.get("chain"):
+                cmd.extend(["--chain", str(args["chain"])])
+            if args.get("posecheck_gate"):
+                cmd.extend(["--posecheck-gate", str(args["posecheck_gate"])])
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_md_analyze":
+            cmd = ["md-analyze", "--rmsf", str(args["rmsf_path"]), "--json"]
+            if args.get("timeseries_path"):
+                cmd.extend(["--timeseries", str(args["timeseries_path"])])
+            if args.get("core"):
+                cmd.extend(["--core", str(args["core"])])
+            if args.get("exclude"):
+                cmd.extend(["--exclude", str(args["exclude"])])
+            if args.get("hinge"):
+                cmd.extend(["--hinge", str(args["hinge"])])
+            if args.get("window"):
+                cmd.extend(["--window", str(args["window"])])
+            if args.get("mapping_path"):
+                cmd.extend(["--mapping", str(args["mapping_path"])])
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
+
+        if name == "dockstudio_report":
+            cmd = ["report", str(args["run_dir"]), "--json"]
+            if args.get("out_dir"):
+                cmd.extend(["--out", str(args["out_dir"])])
+            if args.get("top_n") is not None:
+                cmd.extend(["--top-n", str(int(args["top_n"]))])
+            if args.get("cocrystal_path"):
+                cmd.extend(["--cocrystal", str(args["cocrystal_path"])])
+            if args.get("receptor_path"):
+                cmd.extend(["--receptor", str(args["receptor_path"])])
+            if args.get("cross_val_path"):
+                cmd.extend(["--cross-val", str(args["cross_val_path"])])
+            if args.get("boltz_csv"):
+                cmd.extend(["--boltz-csv", str(args["boltz_csv"])])
+            if args.get("boltz_dir"):
+                cmd.extend(["--boltz-dir", str(args["boltz_dir"])])
+            if args.get("no_plip"):
+                cmd.append("--no-plip")
+            if args.get("no_2d"):
+                cmd.append("--no-2d")
+            if args.get("pse"):
+                cmd.append("--pse")
+            rc, data = _run_cli_json_captured(cmd)
+            return rc == 0, data
 
         if name == "dockstudio_task_status":
             return TASK_MANAGER.get_status(
@@ -1284,7 +2076,67 @@ def dispatch_mcp_tool(
         return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+def _read_dynamic_resource(uri: str) -> tuple[bool, dict[str, Any] | str]:
+    if uri == "dockstudio://schema/data-dictionary":
+        return True, {
+            "delivery_bundle_dictionary": DATA_DICTIONARY,
+            "screening_funnel_dictionary": SCREENING_DATA_DICTIONARY,
+        }
+    if uri == "dockstudio://system/accel-status":
+        return True, accel_status()
+
+    m_manifest = re.match(r"^dockstudio://tasks/([^/]+)/manifest$", uri)
+    if m_manifest:
+        task_id = m_manifest.group(1)
+        ok, st = TASK_MANAGER.get_status(task_id=task_id, tail_lines=0)
+        if not ok:
+            return False, str(st.get("error") or f"Task not found: {task_id}")
+        try:
+            validate_mcp_path(str(st["run_dir"]))
+        except PathSandboxError as exc:
+            return False, str(exc)
+        return True, {
+            "task_id": task_id,
+            "status": st.get("status"),
+            "run_dir": st.get("run_dir"),
+            "manifest": st.get("manifest_summary"),
+        }
+
+    m_top = re.match(r"^dockstudio://tasks/([^/]+)/top/(\d+)$", uri)
+    if m_top:
+        task_id, n_str = m_top.group(1), m_top.group(2)
+        ok, st = TASK_MANAGER.get_status(task_id=task_id, tail_lines=0)
+        if not ok:
+            return False, str(st.get("error") or f"Task not found: {task_id}")
+        try:
+            rdir = validate_mcp_path(str(st["run_dir"]))
+        except PathSandboxError as exc:
+            return False, str(exc)
+        limit = max(1, min(int(n_str), 200))
+        return True, inspect_screening_run(rdir, view="top", limit=limit, pocket_probe=False)
+
+    m_lig = re.match(r"^dockstudio://tasks/([^/]+)/ligand/([^/]+)$", uri)
+    if m_lig:
+        task_id, lig_id = m_lig.group(1), m_lig.group(2)
+        ok, st = TASK_MANAGER.get_status(task_id=task_id, tail_lines=0)
+        if not ok:
+            return False, str(st.get("error") or f"Task not found: {task_id}")
+        try:
+            rdir = validate_mcp_path(str(st["run_dir"]))
+        except PathSandboxError as exc:
+            return False, str(exc)
+        return True, inspect_screening_run(
+            rdir, view="ligand", ligand_id=lig_id, pocket_probe=False
+        )
+
+    return False, f"Unknown resource URI: {uri}"
+
+
+def handle_jsonrpc_message(
+    msg: dict[str, Any],
+    *,
+    progress_cb: Callable[[Any, float, float, str], None] | None = None,
+) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 request/notification and return response dict (or None for notifications)."""
     method = str(msg.get("method") or "")
     msg_id = msg.get("id")
@@ -1307,7 +2159,8 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "protocolVersion": negotiated,
                 "capabilities": {
                     "tools": {"listChanged": False},
-                    "resources": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
                 },
                 "serverInfo": {
                     "name": "dockstudio-mcp",
@@ -1332,7 +2185,18 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
             }
         tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken")
+        if progress_token is not None and progress_cb is not None:
+            progress_cb(progress_token, 0.0, 100.0, f"starting {tool_name}")
         ok, result_obj = dispatch_mcp_tool(tool_name, tool_args)
+        if progress_token is not None and progress_cb is not None:
+            progress_cb(
+                progress_token,
+                100.0,
+                100.0,
+                f"finished {tool_name} ({'ok' if ok else 'error'})",
+            )
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1351,30 +2215,56 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": list(MCP_RESOURCES)}}
 
+    if method == "resources/templates/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"resourceTemplates": list(MCP_RESOURCE_TEMPLATES)},
+        }
+
     if method == "resources/read":
         uri = str(params.get("uri") or "")
-        if uri == "dockstudio://schema/data-dictionary":
-            combined = {
-                "delivery_bundle_dictionary": DATA_DICTIONARY,
-                "screening_funnel_dictionary": SCREENING_DATA_DICTIONARY,
-            }
+        ok_res, payload_or_err = _read_dynamic_resource(uri)
+        if not ok_res:
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "result": {
-                    "contents": [
-                        {
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": json.dumps(combined, ensure_ascii=False, indent=2),
-                        }
-                    ]
-                },
+                "error": {"code": -32602, "message": str(payload_or_err)},
             }
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+            "result": {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload_or_err, ensure_ascii=False, indent=2),
+                    }
+                ]
+            },
+        }
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": list(MCP_PROMPTS)}}
+
+    if method == "prompts/get":
+        pname = str(params.get("name") or "")
+        pargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        spec = next((p for p in MCP_PROMPTS if p["name"] == pname), None)
+        if spec is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": f"Unknown prompt: {pname}"},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "description": spec["description"],
+                "messages": _render_prompt_messages(pname, pargs),
+            },
         }
 
     return {
@@ -1423,6 +2313,7 @@ def serve_mcp_stdio(
     """Run the MCP JSON-RPC 2.0 server loop over `stdio`."""
     reader = in_stream if in_stream is not None else sys.stdin.buffer
     writer = out_stream if out_stream is not None else sys.stdout.buffer
+    write_lock = threading.Lock()
 
     while True:
         try:
@@ -1433,13 +2324,36 @@ def serve_mcp_stdio(
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             }
-            _write_rpc(writer, err_resp, "newline")
+            with write_lock:
+                _write_rpc(writer, err_resp, "newline")
             continue
         if msg is None:
             break
-        resp = handle_jsonrpc_message(msg)
+
+        def _emit_progress(
+            token: Any,
+            progress: float,
+            total: float,
+            message: str,
+            _framing: str = framing,
+        ) -> None:
+            note = {
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": progress,
+                    "total": total,
+                    "message": message,
+                },
+            }
+            with write_lock:
+                _write_rpc(writer, note, _framing)
+
+        resp = handle_jsonrpc_message(msg, progress_cb=_emit_progress)
         if resp is not None:
-            _write_rpc(writer, resp, framing)
+            with write_lock:
+                _write_rpc(writer, resp, framing)
     return 0
 
 
@@ -1459,6 +2373,9 @@ def run_mcp_command(
             "n_tools": len(MCP_TOOLS),
             "tools": list(MCP_TOOLS),
             "resources": list(MCP_RESOURCES),
+            "resourceTemplates": list(MCP_RESOURCE_TEMPLATES),
+            "prompts": list(MCP_PROMPTS),
+            "accelerator": accel_status(),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0

@@ -74,7 +74,13 @@ def detect_pockets(pdb_path: Path, top_n: int = 5) -> list[Pocket]:
     if len(free_idx) == 0:
         return []
     world = lo + free_idx * _GRID_STEP
-    burial = tree.query_ball_point(world, r=_BURIAL_R, return_length=True)
+    from ..accel import voxel_burial_counts as _rs_voxel_burial
+
+    burial_rs = _rs_voxel_burial(coords, world, _BURIAL_R)
+    if burial_rs is not None:
+        burial = burial_rs
+    else:
+        burial = tree.query_ball_point(world, r=_BURIAL_R, return_length=True)
     threshold = max(float(np.quantile(burial, _BURIAL_Q)), 80.0)
     candidates = free_idx[burial >= threshold]
 
@@ -209,10 +215,15 @@ def _extract_chain_ca(pdb_path: Path) -> dict[str, list[tuple[str, str, np.ndarr
 
 
 def _nw_align(seq_a: str, seq_b: str) -> list[tuple[int, int]]:
-    """Pure-Python Needleman-Wunsch global alignment returning aligned index pairs."""
+    """Needleman-Wunsch global alignment (Rust fast-path with exact pure-Python fallback)."""
     n, m = len(seq_a), len(seq_b)
     if n == 0 or m == 0:
         return []
+    from ..accel import nw_align as _rs_nw_align
+
+    rs_pairs = _rs_nw_align(seq_a, seq_b)
+    if rs_pairs is not None:
+        return rs_pairs
     match_score, mismatch_score, gap_score = 2, -1, -2
     dp = np.zeros((n + 1, m + 1), dtype=np.int32)
     dp[:, 0] = np.arange(n + 1, dtype=np.int32) * gap_score
