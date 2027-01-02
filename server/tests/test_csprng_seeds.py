@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 from rdkit import Chem
+from rdkit.Chem import AllChem
 
-from dockstudio.analysis import scoring_rigor
+from dockstudio.analysis import orthogonal_refine, scoring_rigor
+from dockstudio.cli import _build_parser
 from dockstudio.cli.commands.verify import ConfParams, DeliveryPackage, _verify_t2
 from dockstudio.core import screen_runner as sr
+from dockstudio.core.active_learning import (
+    BootstrapRidgeSurrogate,
+    maxmin_diversity_select,
+    run_active_learning_screen,
+)
+from dockstudio.core.ensemble_screen import run_ensemble_screen
 from dockstudio.engines.base import BaseEngine, EngineManifest
+from dockstudio.mcp_server import MCP_TOOLS, _build_al_screen_argv, _build_ensemble_screen_argv
 from dockstudio.models import Box, DockParams, DockResult, Pose, PreparedLigand, ScreeningConfig
 from dockstudio.prep import tcm
 from dockstudio.seeds import (
     CSPRNG_SOURCE,
     SEED_MAX,
     SEED_MIN,
+    derive_tier2_seeds,
     generate_seed,
     generate_seeds,
     parse_seeds_spec,
@@ -206,3 +218,264 @@ def test_rdkit_conformer_and_strain_accept_default_csprng_and_explicit_seed() ->
     g_default = scoring_rigor._search_conformational_global_minimum(mol_h, use_mmff=True)
     g_explicit = scoring_rigor._search_conformational_global_minimum(mol_h, use_mmff=True, seed=42)
     assert isinstance(g_default, float) and isinstance(g_explicit, float)
+
+
+def test_derive_tier2_seeds_csprng_and_overflow_safe() -> None:
+    d1 = derive_tier2_seeds(1000, explicit=False)
+    d2 = derive_tier2_seeds(1000, explicit=False)
+    assert d1[0] == 1000 and d2[0] == 1000
+    assert len(d1) == 3 and len(set(d1)) == 3
+    assert len(d2) == 3 and len(set(d2)) == 3
+    assert all(_in_seed_range(s) for s in d1 + d2)
+    assert d1 != d2
+
+    exp = derive_tier2_seeds(42, explicit=True)
+    assert exp == [42, 1066, 2090]
+
+    near_max = derive_tier2_seeds(SEED_MAX, explicit=True)
+    assert len(near_max) == 3 and len(set(near_max)) == 3
+    assert all(_in_seed_range(s) for s in near_max)
+    assert near_max == [SEED_MAX, SEED_MAX - 1024, SEED_MAX - 2048]
+
+
+def test_active_learning_helpers_default_to_csprng() -> None:
+    s1 = BootstrapRidgeSurrogate()
+    s2 = BootstrapRidgeSurrogate(seed=None)
+    s3 = BootstrapRidgeSurrogate(seed=42)
+    assert s1.seed is not None and _in_seed_range(s1.seed)
+    assert s2.seed is not None and _in_seed_range(s2.seed)
+    assert s1.seed != s2.seed
+    assert s3.seed == 42
+
+    rng = np.random.default_rng(0)
+    bits = (rng.random((60, 128)) < 0.1).astype(np.float32)
+    sel_default = maxmin_diversity_select(bits, 8)
+    assert len(sel_default) == 8 and len(set(sel_default)) == 8
+    sel_a = maxmin_diversity_select(bits, 8, seed=42)
+    sel_b = maxmin_diversity_select(bits, 8, seed=42)
+    assert sel_a == sel_b
+
+
+def test_cli_parsers_and_mcp_schemas_default_to_csprng() -> None:
+    parser = _build_parser()
+    al_args = parser.parse_args(
+        ["al-screen", "-r", "rec.pdb", "-l", "lib.smi", "--box-center", "0,0,0"]
+    )
+    assert al_args.seed is None
+    al_explicit = parser.parse_args(
+        ["al-screen", "-r", "rec.pdb", "-l", "lib.smi", "--box-center", "0,0,0", "--seed", "123"]
+    )
+    assert al_explicit.seed == 123
+
+    ens_args = parser.parse_args(
+        [
+            "ensemble-screen",
+            "-r",
+            "a=a.pdb",
+            "-r",
+            "b=b.pdb",
+            "-l",
+            "lib.smi",
+            "--box-center",
+            "0,0,0",
+        ]
+    )
+    assert ens_args.seed is None
+    ens_explicit = parser.parse_args(
+        [
+            "ensemble-screen",
+            "-r",
+            "a=a.pdb",
+            "-r",
+            "b=b.pdb",
+            "-l",
+            "lib.smi",
+            "--box-center",
+            "0,0,0",
+            "--seed",
+            "123",
+        ]
+    )
+    assert ens_explicit.seed == 123
+
+    for tool_name in (
+        "dockstudio_dock",
+        "dockstudio_al_screen",
+        "dockstudio_al_screen_start",
+        "dockstudio_ensemble_screen",
+        "dockstudio_ensemble_screen_start",
+    ):
+        tool = next(t for t in MCP_TOOLS if t["name"] == tool_name)
+        seed_prop = tool["inputSchema"]["properties"]["seed"]
+        assert "default" not in seed_prop, f"{tool_name} must not hardcode seed default"
+
+    al_argv = _build_al_screen_argv(
+        {"receptor_path": "r.pdb", "library_path": "l.smi", "box_center": "0,0,0", "out_dir": "o"}
+    )
+    assert "--seed" not in al_argv
+    ens_argv = _build_ensemble_screen_argv(
+        {
+            "receptors": ["a=a.pdb", "b=b.pdb"],
+            "library_path": "l.smi",
+            "box_center": "0,0,0",
+            "out_dir": "o",
+        }
+    )
+    assert "--seed" not in ens_argv
+
+
+def test_al_screen_and_resume_use_csprng_and_persist_seed(tmp_path: Path) -> None:
+    rec = tmp_path / "receptor.pdbqt"
+    rec.write_text(
+        "ATOM      1  N   ASP A  25      16.000  25.000   4.000  1.00  0.00    -0.300 N\nTER\n",
+        encoding="utf-8",
+    )
+    smi = tmp_path / "lib.smi"
+    smi.write_text(
+        "CCO ethanol\nc1ccccc1 benzene\nCCN ethylamine\nCC(=O)O acetic\n",
+        encoding="utf-8",
+    )
+    box = Box(center=(16.0, 25.0, 4.0), size=(20.0, 20.0, 20.0))
+
+    eng1 = _MockSeedRecordingEngine()
+    out1 = tmp_path / "al1"
+    m1 = run_active_learning_screen(
+        receptor_pdbqt=rec,
+        protein_pdb=None,
+        receptor_id="rec",
+        library_path=smi,
+        box=box,
+        out_dir=out1,
+        engine=eng1,
+        init_batch_size=2,
+        batch_per_round=1,
+        max_rounds=0,
+        tcm_mode=False,
+        posecheck_gate="warn",
+        plateau_patience=0,
+    )
+    eng2 = _MockSeedRecordingEngine()
+    out2 = tmp_path / "al2"
+    m2 = run_active_learning_screen(
+        receptor_pdbqt=rec,
+        protein_pdb=None,
+        receptor_id="rec",
+        library_path=smi,
+        box=box,
+        out_dir=out2,
+        engine=eng2,
+        init_batch_size=2,
+        batch_per_round=1,
+        max_rounds=0,
+        tcm_mode=False,
+        posecheck_gate="warn",
+        plateau_patience=0,
+    )
+    assert _in_seed_range(m1["seed"]) and _in_seed_range(m2["seed"])
+    assert m1["seed"] != m2["seed"]
+    assert all(s == m1["seed"] for s in eng1.recorded_seeds)
+    assert all(s == m2["seed"] for s in eng2.recorded_seeds)
+
+    ckpt_lines = (out1 / "al_checkpoint.jsonl").read_text(encoding="utf-8").splitlines()
+    assert ckpt_lines and json.loads(ckpt_lines[0])["seed"] == m1["seed"]
+
+    # Resuming without explicit seed must inherit checkpoint seed
+    eng_res = _MockSeedRecordingEngine()
+    m_res = run_active_learning_screen(
+        receptor_pdbqt=rec,
+        protein_pdb=None,
+        receptor_id="rec",
+        library_path=smi,
+        box=box,
+        out_dir=out1,
+        engine=eng_res,
+        init_batch_size=2,
+        batch_per_round=1,
+        max_rounds=1,
+        tcm_mode=False,
+        posecheck_gate="warn",
+        plateau_patience=0,
+        resume=True,
+    )
+    assert m_res["seed"] == m1["seed"]
+    assert eng_res.recorded_seeds and all(s == m1["seed"] for s in eng_res.recorded_seeds)
+
+
+def test_ensemble_screen_defaults_to_csprng(tmp_path: Path) -> None:
+    fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+    src_pdb = fixtures_dir / "1HSG.pdb"
+    smi = tmp_path / "lib.smi"
+    smi.write_text("CCO ethanol\nc1ccccc1 benzene\n", encoding="utf-8")
+    box = Box(center=(16.0, 25.0, 4.0), size=(20.0, 20.0, 20.0))
+
+    eng1 = _MockSeedRecordingEngine()
+    m1 = run_ensemble_screen(
+        receptors=[("a", src_pdb), ("b", src_pdb)],
+        library_path=smi,
+        ref_box=box,
+        out_dir=tmp_path / "ens1",
+        engine=eng1,
+        align_receptors=False,
+        tcm_mode=False,
+        posecheck_gate="warn",
+    )
+    eng2 = _MockSeedRecordingEngine()
+    m2 = run_ensemble_screen(
+        receptors=[("a", src_pdb), ("b", src_pdb)],
+        library_path=smi,
+        ref_box=box,
+        out_dir=tmp_path / "ens2",
+        engine=eng2,
+        align_receptors=False,
+        tcm_mode=False,
+        posecheck_gate="warn",
+    )
+    assert _in_seed_range(m1["seed"]) and _in_seed_range(m2["seed"])
+    assert m1["seed"] != m2["seed"]
+    assert eng1.recorded_seeds and all(s == m1["seed"] for s in eng1.recorded_seeds)
+    assert eng2.recorded_seeds and all(s == m2["seed"] for s in eng2.recorded_seeds)
+
+
+def test_relax_pose_in_pocket_forwards_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    assert mol is not None
+    assert AllChem.EmbedMolecule(mol, randomSeed=7) == 0
+    sdf_path = tmp_path / "pose.sdf"
+    sdf_path.write_text(Chem.MolToMolBlock(mol), encoding="utf-8")
+    rec_path = tmp_path / "rec.pdb"
+    rec_path.write_text(
+        "ATOM      1  N   ASP A  25      10.000  10.000  10.000  1.00  0.00           N\nEND\n",
+        encoding="utf-8",
+    )
+
+    seen_seeds: list[int | None] = []
+    orig_fn = orthogonal_refine._search_conformational_global_minimum
+
+    def _spy(m: Chem.Mol, use_mmff: bool, seed: int | None = None) -> float | None:
+        seen_seeds.append(seed)
+        return orig_fn(m, use_mmff, seed=seed)
+
+    monkeypatch.setattr(orthogonal_refine, "_search_conformational_global_minimum", _spy)
+
+    orthogonal_refine.relax_pose_in_pocket(
+        ligand_id="L1",
+        ligand_name="ethanol",
+        pose_sdf_path=sdf_path,
+        receptor_path=rec_path,
+        out_pose_sdf=tmp_path / "rel_default.sdf",
+        backend="rdkit",
+        max_steps=5,
+    )
+    orthogonal_refine.relax_pose_in_pocket(
+        ligand_id="L1",
+        ligand_name="ethanol",
+        pose_sdf_path=sdf_path,
+        receptor_path=rec_path,
+        out_pose_sdf=tmp_path / "rel_explicit.sdf",
+        backend="rdkit",
+        max_steps=5,
+        seed=77,
+    )
+    assert seen_seeds == [None, 77]

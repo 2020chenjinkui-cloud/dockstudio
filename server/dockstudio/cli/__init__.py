@@ -444,7 +444,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--resume", action="store_true", help="从 al_checkpoint.jsonl 断点续跑后续轮次"
     )
     al_p.add_argument("--kappa", type=float, default=1.5, help="UCB 探索系数 κ (默认 1.5)")
-    al_p.add_argument("--seed", type=int, default=42, help="确定性随机种子 (默认 42)")
+    al_p.add_argument(
+        "--seed", type=int, default=None, help="随机种子 (默认 OS CSPRNG，传入整数可确定性复现)"
+    )
     al_p.add_argument("--no-tcm-mode", action="store_true", help="关闭中药糖苷双轨衍生")
     al_p.add_argument(
         "--tiered-per-round", action="store_true", help="每轮内部额外启用三级漏斗裁剪"
@@ -522,7 +524,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--keep-metals", choices=["none", "auto", "all"], default="none", help="金属辅因子保留策略"
     )
     ens_p.add_argument("-e", "--engine", default="vina", help="对接引擎 (默认 vina)")
-    ens_p.add_argument("--seed", type=int, default=42, help="确定性随机种子 (默认 42)")
+    ens_p.add_argument(
+        "--seed", type=int, default=None, help="随机种子 (默认 OS CSPRNG，传入整数可确定性复现)"
+    )
     ens_p.add_argument("-c", "--cpu", type=int, default=4, help="总 CPU 核心数 (默认 4)")
     ens_p.add_argument("--cpu-per-job", type=int, default=2, help="单任务 CPU 线程数 (默认 2)")
     ens_p.add_argument(

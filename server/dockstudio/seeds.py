@@ -97,3 +97,19 @@ def parse_seeds_spec(
     if not parsed:
         return generate_seeds(default_count)
     return parsed
+
+
+def derive_tier2_seeds(base_seed: int, *, explicit: bool = False) -> list[int]:
+    """Derive 3 bounded signed-32-bit Tier-2 seeds from ``base_seed``.
+
+    When ``explicit=False`` (default OS CSPRNG run), draw 2 fresh distinct
+    CSPRNG seeds excluding ``base_seed``. When ``explicit=True`` (deterministic
+    replay), apply bounded offsets inside ``[SEED_MIN, SEED_MAX]`` so seeds near
+    ``SEED_MAX`` never overflow docking engines.
+    """
+    s0 = int(base_seed)
+    if not explicit:
+        return [s0, *generate_seeds(2, exclude={s0})]
+    s1 = s0 + 1024 if s0 <= SEED_MAX - 1024 else s0 - 1024
+    s2 = s0 + 2048 if s0 <= SEED_MAX - 2048 else s0 - 2048
+    return [s0, s1, s2]

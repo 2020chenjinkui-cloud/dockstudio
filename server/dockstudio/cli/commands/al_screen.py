@@ -107,7 +107,7 @@ def run_al_screen_cli(
     target: str = DEFAULT_TARGET,
     surrogate_model: str = DEFAULT_SURROGATE,
     kappa: float = 1.5,
-    seed: int = 42,
+    seed: int | None = None,
     tcm_mode: bool = True,
     tiered_per_round: bool = False,
     cpu: int = 4,

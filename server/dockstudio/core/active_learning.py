@@ -60,6 +60,7 @@ from ..prep.library import (
     parse_library_2d_pool,
     prepare_2d_batch_to_3d,
 )
+from ..seeds import SEED_MAX, derive_tier2_seeds, generate_seed
 from .orchestrator import PrepareRegistry
 from .screen_runner import (
     ScreeningRunner,
@@ -187,16 +188,21 @@ def maxmin_diversity_select(
     bits_mat: np.ndarray,
     k: int,
     *,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> list[int]:
-    """Deterministic greedy MaxMin Tanimoto diversity sampling of ``k`` indices."""
+    """Greedy MaxMin Tanimoto diversity sampling of ``k`` indices.
+
+    Defaults to drawing a fresh starting index seed from the OS CSPRNG; pass
+    an explicit integer ``seed`` for deterministic replay.
+    """
     n = bits_mat.shape[0]
     if k >= n:
         return list(range(n))
     if k <= 0:
         return []
 
-    rng = np.random.default_rng(int(seed))
+    eff_seed = generate_seed() if seed is None else int(seed)
+    rng = np.random.default_rng(eff_seed)
     first = int(rng.integers(0, n))
     from ..accel import maxmin_tanimoto_select as _rs_maxmin
 
@@ -237,8 +243,12 @@ class BootstrapRidgeSurrogate:
 
     n_estimators: int = 16
     alpha: float = 10.0
-    seed: int = 42
+    seed: int | None = None
     _weights: np.ndarray | None = None  # shape (D + 1, M)
+
+    def __post_init__(self) -> None:
+        if self.seed is None:
+            self.seed = generate_seed()
 
     def fit(self, x_train: np.ndarray, y_train: np.ndarray) -> BootstrapRidgeSurrogate:
         n_samples, n_feat = x_train.shape
@@ -248,7 +258,8 @@ class BootstrapRidgeSurrogate:
         reg_diag = np.full(n_feat + 1, float(self.alpha), dtype=np.float64)
         reg_diag[-1] = 1e-4  # unpenalized bias term
 
-        rng = np.random.default_rng(int(self.seed))
+        eff_seed = generate_seed() if self.seed is None else int(self.seed)
+        rng = np.random.default_rng(eff_seed)
         weights = np.zeros((n_feat + 1, self.n_estimators), dtype=np.float64)
         for m in range(self.n_estimators):
             if m == 0 or n_samples < 4:
@@ -560,7 +571,7 @@ def run_active_learning_screen(
     kappa: float = 1.5,
     surrogate_alpha: float = 8.0,
     n_estimators: int = 16,
-    seed: int = 42,
+    seed: int | None = None,
     tcm_mode: bool = True,
     tiered_per_round: bool = False,
     cpu: int = 4,
@@ -722,6 +733,22 @@ def run_active_learning_screen(
     inputs_root.mkdir(parents=True, exist_ok=True)
     checkpoint_path = out_dir / CHECKPOINT_FILENAME
 
+    explicit_seed = seed is not None
+    ckpt_records: list[dict[str, Any]] | None = None
+    ckpt_seed: int | None = None
+    if resume and checkpoint_path.is_file():
+        ckpt_records = _load_checkpoint(checkpoint_path)
+        for rec in ckpt_records:
+            if rec.get("seed") is not None:
+                ckpt_seed = int(rec["seed"])
+                break
+    effective_seed = (
+        int(seed)
+        if seed is not None
+        else (ckpt_seed if ckpt_seed is not None else generate_seed())
+    )
+    round_tier2_seeds = derive_tier2_seeds(effective_seed, explicit=explicit_seed)
+
     def _make_surrogate(n_train: int) -> tuple[TanimotoGPSurrogate | BootstrapRidgeSurrogate, str]:
         use_gp = surrogate_req == "tanimoto_gp" or (
             surrogate_req == "auto" and n_train <= TANIMOTO_GP_MAX_TRAIN
@@ -732,7 +759,7 @@ def run_active_learning_screen(
             BootstrapRidgeSurrogate(
                 n_estimators=max(4, int(n_estimators)),
                 alpha=float(surrogate_alpha),
-                seed=int(seed),
+                seed=effective_seed,
             ),
             "BootstrapMorganRidgeEnsemble",
         )
@@ -753,7 +780,7 @@ def run_active_learning_screen(
     resumed_from_round: int | None = None
 
     if resume and checkpoint_path.is_file():
-        ckpt_records = _load_checkpoint(checkpoint_path)
+        assert ckpt_records is not None
         for rec in ckpt_records:
             ckpt_pool_id = rec.get("pool_id")
             if ckpt_pool_id and ckpt_pool_id != pool_id:
@@ -844,7 +871,7 @@ def run_active_learning_screen(
             strategy = "maxmin_diversity_seed"
             sub_bits = bits_all[unscreened_indices]
             rel_sel = maxmin_diversity_select(
-                sub_bits, min(k_init, len(unscreened_indices)), seed=seed
+                sub_bits, min(k_init, len(unscreened_indices)), seed=effective_seed
             )
             chosen_indices = [unscreened_indices[j] for j in rel_sel]
         else:
@@ -873,7 +900,9 @@ def run_active_learning_screen(
             else:
                 sub_bits = bits_all[unscreened_indices]
                 rel_sel = maxmin_diversity_select(
-                    sub_bits, min(k_step, len(unscreened_indices)), seed=seed + r_idx
+                    sub_bits,
+                    min(k_step, len(unscreened_indices)),
+                    seed=((effective_seed - 1 + r_idx) % SEED_MAX) + 1,
                 )
                 chosen_indices = [unscreened_indices[j] for j in rel_sel]
 
@@ -938,8 +967,8 @@ def run_active_learning_screen(
                 enable_tiered_funnel=bool(tiered_per_round),
                 tier1_keep_ratio=0.50 if tiered_per_round else 1.0,
                 tier2_keep_ratio=0.50 if tiered_per_round else 1.0,
-                tier1_seed=int(seed),
-                tier2_seeds=[int(seed), int(seed) + 1024, int(seed) + 2048],
+                tier1_seed=effective_seed,
+                tier2_seeds=list(round_tier2_seeds),
                 enable_plip_tier3=False,
                 enable_gnina_rescore=False,
                 posecheck_gate=posecheck_gate,
@@ -1120,6 +1149,7 @@ def run_active_learning_screen(
             checkpoint_path,
             {
                 "pool_id": pool_id,
+                "seed": effective_seed,
                 "round": r_idx,
                 "r_summary": r_summary,
                 "r_csv_row": r_csv_row,
@@ -1312,7 +1342,7 @@ def run_active_learning_screen(
         "mode": "active_learning_virtual_screening",
         "out_dir": str(out_dir),
         "engine": resolved_eng.manifest.name,
-        "seed": int(seed),
+        "seed": effective_seed,
         "acquisition": acq_mode,
         "target": target_mode,
         "kappa": float(kappa),

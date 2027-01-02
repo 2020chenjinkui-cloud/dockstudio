@@ -113,7 +113,7 @@ def run_ensemble_screen_cli(
     water_max_bfactor: float = DEFAULT_WATER_MAX_BFACTOR,
     water_min_hbonds: int = DEFAULT_WATER_MIN_HBONDS,
     engine_name: str = "vina",
-    seed: int = 42,
+    seed: int | None = None,
     cpu: int = 4,
     cpu_per_job: int = 2,
     prep_workers: int = 1,

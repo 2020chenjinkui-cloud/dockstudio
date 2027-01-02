@@ -55,6 +55,7 @@ from ..prep.receptor import (
     DEFAULT_WATER_MIN_HBONDS,
     prepare_receptor,
 )
+from ..seeds import derive_tier2_seeds, generate_seed
 from .active_learning import (
     DEFAULT_ACQUISITION,
     DEFAULT_SURROGATE,
@@ -409,7 +410,7 @@ def run_ensemble_screen(
     water_max_bfactor: float = DEFAULT_WATER_MAX_BFACTOR,
     water_min_hbonds: int = DEFAULT_WATER_MIN_HBONDS,
     engine: DockEngine | str = "vina",
-    seed: int = 42,
+    seed: int | None = None,
     tcm_mode: bool = True,
     tiered: bool = False,
     cpu: int = 4,
@@ -453,6 +454,23 @@ def run_ensemble_screen(
     out_dir = Path(out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     t0_global = time.time()
+
+    explicit_seed = seed is not None
+    prev_seed: int | None = None
+    prev_manifest_path = out_dir / "ensemble_manifest.json"
+    if resume and seed is None and prev_manifest_path.is_file():
+        try:
+            raw_prev = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(raw_prev, dict) and raw_prev.get("seed") is not None:
+                prev_seed = int(raw_prev["seed"])
+        except Exception:
+            prev_seed = None
+    effective_seed = (
+        int(seed)
+        if seed is not None
+        else (prev_seed if prev_seed is not None else generate_seed())
+    )
+    ensemble_tier2_seeds = derive_tier2_seeds(effective_seed, explicit=explicit_seed)
 
     resolved_eng = get_engine(engine) if isinstance(engine, str) else engine
     if resolved_eng is None:
@@ -531,8 +549,8 @@ def run_ensemble_screen(
                 enable_tiered_funnel=bool(tiered),
                 tier1_keep_ratio=0.50 if tiered else 1.0,
                 tier2_keep_ratio=0.50 if tiered else 1.0,
-                tier1_seed=int(seed),
-                tier2_seeds=[int(seed), int(seed) + 1024, int(seed) + 2048],
+                tier1_seed=effective_seed,
+                tier2_seeds=list(ensemble_tier2_seeds),
                 enable_plip_tier3=False,
                 enable_gnina_rescore=False,
                 posecheck_gate=posecheck_gate,
@@ -567,7 +585,7 @@ def run_ensemble_screen(
                 target=target,
                 surrogate_model=surrogate_model,
                 kappa=kappa,
-                seed=seed,
+                seed=effective_seed,
                 tcm_mode=tcm_mode,
                 tiered_per_round=bool(tiered),
                 cpu=cpu,
@@ -723,7 +741,7 @@ def run_ensemble_screen(
         "mode": mode_norm,
         "out_dir": str(out_dir),
         "engine": resolved_eng.manifest.name,
-        "seed": int(seed),
+        "seed": effective_seed,
         "temperature_k": float(temperature_k),
         "keep_waters": keep_waters,
         "keep_metals": keep_metals,

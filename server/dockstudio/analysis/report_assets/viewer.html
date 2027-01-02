@@ -20,22 +20,33 @@ __THREEDMOL_TAG__
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/></symbol>
   <symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></symbol>
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></symbol>
-  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16"/><path d="M4 20V4"/><circle cx="9" cy="14" r="1.5"/><circle cx="14" cy="9" r="1.5"/><circle cx="18" cy="12" r="1.5"/></symbol>
+  <symbol id="i-spin" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></symbol>
+  <symbol id="i-max" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 20h16"/></symbol>
 </svg>
-<div class="app">
-  <div class="left">
-    <div class="hdr">
+
+<div class="app" id="appRoot">
+  <aside class="panel left">
+    <header class="brand-hdr">
       <div class="hdr-row">
-        <div style="min-width:0;flex:1;">
+        <div class="brand-copy">
+          <div class="brand-eyebrow"><span class="pulse-dot"></span>DockStudio Workbench</div>
           <h1 id="runTitle">__HEADER_TITLE__</h1>
           <div id="runSub" class="sub">__HEADER_SUB__</div>
         </div>
-        <button type="button" id="btnHelp" class="btn btn-icon" title="键盘快捷键 (?)" aria-label="键盘快捷键"><svg class="icon"><use href="#i-help"/></svg></button>
+        <div class="hdr-icons">
+          <button type="button" id="btnScatter" class="icon-btn" title="打分分布散点图 (S)" aria-label="散点图"><svg class="icon"><use href="#i-chart"/></svg></button>
+          <button type="button" id="btnHelp" class="icon-btn" title="键盘快捷键 (?)" aria-label="键盘快捷键"><svg class="icon"><use href="#i-help"/></svg></button>
+        </div>
       </div>
       <div id="headerChips" class="meta-chips"></div>
-    </div>
+    </header>
+
     <div class="filters">
-      <input id="searchBox" type="text" placeholder="搜索名称 / ID / InChIKey / SMILES…" aria-label="搜索候选分子" />
+      <div class="search-wrap">
+        <input id="searchBox" type="text" placeholder="搜索名称 / ID / InChIKey / SMILES… (/)" aria-label="搜索候选分子" />
+      </div>
       <div class="filter-row2">
         <select id="catFilter" aria-label="条目类别">
           <option value="all">全部条目</option>
@@ -54,88 +65,137 @@ __THREEDMOL_TAG__
         </select>
       </div>
       <div class="check-grid">
-        <label class="check-row"><input id="painsFilter" type="checkbox" /> 仅看 PAINS-Clean</label>
-        <label class="check-row"><input id="bidentateOnly" type="checkbox" /> 仅看双齿氢键</label>
-        <label class="check-row"><input id="repOnly" type="checkbox" /> 仅看簇代表</label>
-        <label class="check-row" id="boltzOnlyWrap" style="display:none;"><input id="boltzOnly" type="checkbox" /> 仅含 Boltz</label>
+        <label class="pill-check"><input id="painsFilter" type="checkbox" /> 仅看 PAINS-Clean</label>
+        <label class="pill-check"><input id="bidentateOnly" type="checkbox" /> 双齿氢键</label>
+        <label class="pill-check"><input id="repOnly" type="checkbox" /> 簇代表</label>
+        <label class="pill-check" id="boltzOnlyWrap" style="display:none;"><input id="boltzOnly" type="checkbox" /> 含 Boltz</label>
       </div>
     </div>
+
     <div id="ligList" class="list" role="listbox" aria-label="候选分子列表"></div>
     <div id="listEmpty" class="empty" hidden>
       <div class="empty-title">没有匹配的分子</div>
       <div class="empty-sub">放宽筛选条件，或清空搜索框后重试。</div>
       <button type="button" class="btn btn-sm" id="btnResetFilters">重置筛选</button>
     </div>
-    <div class="shortlist-bar">
-      <span>MD 候选篮: <strong id="shortlistCount">0</strong></span>
-      <button type="button" id="btnExportCsv" class="btn btn-sm" style="margin-left:auto;">导出 CSV</button>
-      <button type="button" id="btnCopyIds" class="btn btn-sm">复制 ID</button>
-      <button type="button" id="btnClearShortlist" class="btn btn-sm">清空</button>
-    </div>
-  </div>
 
-  <div class="center">
-    <div class="toolbar">
-      <div class="tool-group" role="group" aria-label="视角">
-        <button type="button" id="btnZoom" class="btn"><svg class="icon"><use href="#i-target"/></svg>重置口袋视角</button>
-        <label class="btn" title="切换分子时自动对焦到该分子（默认关闭：保持视角便于原位比较）"><input type="checkbox" id="autoZoom" /> 切换时对焦</label>
+    <footer class="shortlist-bar">
+      <div class="sl-count"><span class="sl-star">★</span> MD 篮 <strong id="shortlistCount">0</strong></div>
+      <div class="sl-actions">
+        <button type="button" id="btnExportCsv" class="btn btn-sm btn-primary">导出 CSV</button>
+        <button type="button" id="btnCopyIds" class="btn btn-sm">复制 ID</button>
+        <button type="button" id="btnClearShortlist" class="btn btn-sm">清空</button>
       </div>
-      <div class="tool-group" role="group" aria-label="图层">
-        <label class="btn on" id="wrapDockedPose"><input type="checkbox" id="showDocked" checked /> <svg class="icon"><use href="#i-layers"/></svg>对接构象</label>
-        <label class="btn on"><input type="checkbox" id="showCocrystal" checked /> 共晶对照</label>
-        <label class="btn on" id="wrapBoltzPose" style="display:none;"><input type="checkbox" id="showBoltzPose" checked /> <svg class="icon"><use href="#i-cube"/></svg><span id="boltzPoseLabel">Boltz-2 构象</span></label>
-        <label class="btn on"><input type="checkbox" id="showPocket" checked /> 5Å 口袋侧链</label>
-      </div>
-      <div class="tool-group" role="group" aria-label="标注">
-        <button type="button" id="btnContacts" class="btn on"><svg class="icon"><use href="#i-link"/></svg>PLIP 作用虚线</button>
-        <button type="button" id="btnLabels" class="btn on"><svg class="icon"><use href="#i-tag"/></svg>锚点残基标签</button>
-        <button type="button" id="btnSurface" class="btn"><svg class="icon"><use href="#i-surface"/></svg>口袋表面</button>
-      </div>
-      <div class="tool-group" role="group" aria-label="外观与导出">
-        <button type="button" id="btnTheme" class="btn"><svg class="icon"><use href="#i-sun"/></svg><span id="themeLabel">浅色背景</span></button>
-        <button type="button" id="btnSnapshot" class="btn"><svg class="icon"><use href="#i-camera"/></svg>导出 PNG</button>
-      </div>
-      <div class="legend" aria-label="图例">
-        <span><i class="dot" style="background:var(--mol-docked)"></i>对接</span>
-        <span><i class="dot" style="background:var(--mol-boltz)"></i>Boltz</span>
-        <span><i class="dot" style="background:var(--mol-cocrystal)"></i>共晶</span>
-        <span><i class="dot" style="background:var(--mol-anchor)"></i>锚点侧链</span>
-        <span style="color:var(--contact-hbond)"><i class="dash"></i>氢键</span>
-        <span style="color:var(--contact-pi)"><i class="dash"></i>π堆积</span>
-        <span style="color:var(--contact-salt)"><i class="dash"></i>盐桥/卤键</span>
-        <span style="color:var(--contact-hydro)"><i class="dash"></i>疏水</span>
-      </div>
-    </div>
-    <div id="webglAlert" class="alert"></div>
-    <div class="viewer-wrap">
+    </footer>
+  </aside>
+
+  <main class="stage">
+    <div class="viewer-wrap" id="viewerWrap">
       <div id="viewport"></div>
-      <div id="viewerLoading" class="viewer-loading">正在渲染三维结构…</div>
-      <div id="viewerHint" class="viewer-hint">拖拽旋转 · 滚轮缩放 · 右键平移</div>
-    </div>
-    <div class="status-strip">
-      <span id="statusText">准备就绪</span>
-      <span>快捷键: ↑/↓ 切换 · Space 勾选 MD · ? 查看全部 · PyMOL: inspect_top_hits.pml</span>
-    </div>
-  </div>
+      <div id="dropOverlay" class="drop-overlay" hidden>松开以加载参考共晶配体（.sdf / .pdb / .pdbqt / .mol2）</div>
 
-  <div class="right">
-    <div class="hdr">
+      <!-- Glassmorphic floating top command HUD -->
+      <div class="hud-top" role="toolbar" aria-label="3D 视图控制">
+        <div class="hud-row">
+          <div class="hud-group" role="group" aria-label="视角与蛋白">
+            <button type="button" id="btnZoom" class="hud-btn" title="重置口袋视角"><svg class="icon"><use href="#i-target"/></svg><span>复位</span></button>
+            <label class="hud-btn" title="切换分子时自动对焦"><input type="checkbox" id="autoZoom" /><span>对焦</span></label>
+            <button type="button" id="btnSpin" class="hud-btn" title="自动旋转 (R)"><svg class="icon"><use href="#i-spin"/></svg></button>
+            <button type="button" id="btnFullscreen" class="hud-btn" title="全屏 3D (F)"><svg class="icon"><use href="#i-max"/></svg></button>
+          </div>
+
+          <div class="hud-group" role="group" aria-label="分子图层">
+            <label class="hud-btn on" id="wrapDockedPose"><input type="checkbox" id="showDocked" checked /><i class="dot dot-docked"></i><span>对接构象</span></label>
+            <label class="hud-btn on" id="wrapCocrystal"><input type="checkbox" id="showCocrystal" checked /><i class="dot dot-ref"></i><span id="cocrystalLabel">共晶对照</span></label>
+            <button type="button" id="btnLoadCocrystal" class="hud-btn hud-upload" title="离线加载本地共晶参考配体 (.sdf/.pdb/.mol2/.pdbqt)"><svg class="icon"><use href="#i-upload"/></svg><span id="loadCocrystalText">加载共晶</span></button>
+            <input type="file" id="cocrystalFileInput" accept=".sdf,.pdb,.mol,.mol2,.pdbqt" hidden />
+            <label class="hud-btn on" id="wrapBoltzPose" style="display:none;"><input type="checkbox" id="showBoltzPose" checked /><i class="dot dot-boltz"></i><span id="boltzPoseLabel">Boltz-2 构象</span></label>
+            <label class="hud-btn on" id="wrapPocket"><input type="checkbox" id="showPocket" checked /> 5Å 口袋侧链</label>
+          </div>
+
+          <div class="hud-group" role="group" aria-label="样式与导出">
+            <div class="seg" id="recStyleSeg" role="group" aria-label="受体样式">
+              <button type="button" data-rec-style="cartoon" class="on">飘带</button>
+              <button type="button" data-rec-style="line">细线</button>
+              <button type="button" data-rec-style="hide">隐藏</button>
+            </div>
+            <button type="button" id="btnSurface" class="hud-btn" title="切换口袋表面"><svg class="icon"><use href="#i-surface"/></svg><span>表面</span></button>
+            <button type="button" id="btnTheme" class="hud-btn" title="切换深/浅色主题"><svg class="icon"><use href="#i-sun"/></svg><span id="themeLabel">浅色</span></button>
+            <button type="button" id="btnSnapshot" class="hud-btn" title="导出高清 PNG"><svg class="icon"><use href="#i-camera"/></svg><span>PNG</span></button>
+          </div>
+        </div>
+
+        <div class="hud-row hud-row-sub">
+          <div class="hud-group" role="group" aria-label="相互作用与标注">
+            <button type="button" id="btnContacts" class="hud-btn on"><svg class="icon"><use href="#i-link"/></svg><span>作用虚线</span></button>
+            <button type="button" id="btnLabels" class="hud-btn on"><svg class="icon"><use href="#i-tag"/></svg><span>残基标签</span></button>
+            <button type="button" id="btnDistLabels" class="hud-btn on" title="显示或隐藏虚线距离标注"><span>距离Å</span></button>
+          </div>
+
+          <div class="hud-group hud-types" role="group" aria-label="虚线类型过滤">
+            <button type="button" class="type-pill on" data-ctype="hbond"><i class="dash c-hb"></i>氢键</button>
+            <button type="button" class="type-pill on" data-ctype="pi_stacking"><i class="dash c-pi"></i>π堆积</button>
+            <button type="button" class="type-pill on" data-ctype="salt_hal"><i class="dash c-salt"></i>盐桥/卤键</button>
+            <button type="button" class="type-pill on" data-ctype="hydrophobic"><i class="dash c-hy"></i>疏水</button>
+          </div>
+
+          <div class="hud-group" role="group" aria-label="口袋半径">
+            <span class="hud-cap">半径</span>
+            <div class="seg" id="pocketRadiusSeg">
+              <button type="button" data-radius="4">4Å</button>
+              <button type="button" data-radius="5" class="on">5Å</button>
+              <button type="button" data-radius="6">6Å</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="webglAlert" class="alert"></div>
+      <div id="viewerLoading" class="viewer-loading">正在渲染三维结构…</div>
+      <div id="hudOverlayBadge" class="hud-float-badge" hidden></div>
+      <div id="viewerHint" class="viewer-hint">拖拽旋转 · 滚轮缩放 · 右键平移 · 拖入共晶 SDF/PDB 可即时叠加</div>
+    </div>
+
+    <footer class="status-strip">
+      <span id="statusText">准备就绪</span>
+      <span class="status-meta">↑/↓ 切换 · Space 收藏 · R 旋转 · S 散点图 · F 全屏 · ? 帮助</span>
+    </footer>
+  </main>
+
+  <aside class="panel right">
+    <header class="detail-hdr">
       <div class="hdr-row">
-        <div style="min-width:0;flex:1;">
+        <div class="brand-copy">
           <h1 id="detailTitle">请选择左侧分子</h1>
           <div id="detailSub" class="sub">—</div>
         </div>
         <button type="button" id="btnDetailStar" class="btn btn-sm">☆ 加入 MD</button>
       </div>
-    </div>
+    </header>
     <div id="detailBody" class="right-body"></div>
-  </div>
+  </aside>
 
   <nav class="tabbar" aria-label="面板切换">
     <button type="button" data-tab="list" class="on"><svg class="icon icon-lg"><use href="#i-list"/></svg><span>列表</span></button>
     <button type="button" data-tab="viewer"><svg class="icon icon-lg"><use href="#i-cube"/></svg><span>3D</span></button>
     <button type="button" data-tab="detail"><svg class="icon icon-lg"><use href="#i-doc"/></svg><span>详情</span></button>
   </nav>
+</div>
+
+<div id="scatterModal" class="modal" hidden>
+  <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="scatterTitle">
+    <div class="modal-hdr">
+      <h2 id="scatterTitle">打分景观分布图</h2>
+      <div class="seg" id="scatterYSeg">
+        <button type="button" data-y="cnn" class="on">CNN_Score</button>
+        <button type="button" data-y="ecr">ECR_Score</button>
+        <button type="button" data-y="sile">SILE</button>
+      </div>
+      <button type="button" class="btn btn-sm" id="btnScatterClose">关闭</button>
+    </div>
+    <div class="scatter-sub">X 轴为 Vina 亲和力（越左越强）；点击任意圆点可在 3D 视窗中立即定位该分子，金色描边表示已加入 MD 候选篮。</div>
+    <div id="scatterWrap" class="scatter-wrap"></div>
+  </div>
 </div>
 
 <div id="helpModal" class="modal" hidden>
@@ -145,9 +205,12 @@ __THREEDMOL_TAG__
       <kbd>↑ / ↓</kbd><span>上一个 / 下一个分子</span>
       <kbd>Home / End</kbd><span>跳到首 / 末个分子</span>
       <kbd>Space</kbd><span>加入或移出 MD 候选篮</span>
+      <kbd>R</kbd><span>切换 3D 自动旋转</span>
+      <kbd>S</kbd><span>打开打分分布散点图</span>
+      <kbd>F</kbd><span>切换 3D 全屏视图</span>
       <kbd>/</kbd><span>聚焦搜索框</span>
-      <kbd>Esc</kbd><span>清空搜索 / 关闭本面板</span>
-      <kbd>?</kbd><span>打开本面板</span>
+      <kbd>Esc</kbd><span>清空搜索 / 关闭弹窗</span>
+      <kbd>?</kbd><span>打开本帮助面板</span>
     </div>
     <div style="margin-top:16px;display:flex;justify-content:flex-end;">
       <button type="button" class="btn btn-sm" id="btnHelpClose">关闭</button>

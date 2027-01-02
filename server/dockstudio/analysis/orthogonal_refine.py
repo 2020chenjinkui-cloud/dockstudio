@@ -1026,6 +1026,7 @@ def relax_pose_in_pocket(
     restraint_k: float = 2.0,
     pocket_shell_a: float = 8.0,
     rescore_vina: bool = False,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Perform short pocket-restrained energy minimization of a docked ligand pose.
 
@@ -1080,7 +1081,7 @@ def relax_pose_in_pocket(
         for e in (
             _relaxed_energy(Chem.Mol(mol_before_copy), use_mmff_probe),
             _search_conformational_global_minimum(
-                Chem.Mol(mol_before_copy), use_mmff_probe, seed=42
+                Chem.Mol(mol_before_copy), use_mmff_probe, seed=seed
             ),
         )
         if e is not None and math.isfinite(e)

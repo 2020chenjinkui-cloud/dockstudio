@@ -586,6 +586,7 @@ def build_job_delivery_zip(
     analyses_by_idx = {a.pose_index: a for a in analyses}
 
     crystal_ref: str | None = None
+    crystal_sdf: Path | None = None
     crystal_series: dict[int, CrystalPoseRmsd] | None = None
     if receptor is not None and pose_paths:
         crystal_ref, crystal_sdf = cocrystal_reference(Path(receptor.pdbqt_path).parent)
@@ -625,6 +626,7 @@ def build_job_delivery_zip(
             diagram_svg=diagrams.get(1, ""),
             crystal_reference=crystal_ref,
             crystal_rmsd_series=crystal_series,
+            crystal_sdf_path=crystal_sdf,
             offline_3dmol=True,
         )
 
